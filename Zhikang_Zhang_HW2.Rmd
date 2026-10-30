@@ -1,0 +1,640 @@
+---
+title: "HW2"
+author: "zhikang zhang"
+date: "2026-09-28"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Question 1
+(a)
+```{r}
+library(MASS)
+data(Boston)
+y <- Boston$medv
+X <- as.matrix(Boston[, -which(names(Boston) == "medv")])
+X_scaled <- scale(X)
+y_scaled <- as.numeric(scale(y))
+head(X_scaled)
+head(y_scaled)
+```
+The predictors and response were centered and scaled using the scale() function.
+
+(b)
+```{r}
+
+ridge_loss <- function(beta, X, y, lambda) {
+  
+  y_hat <- X %*% beta
+  
+  rss <- sum((y - y_hat)^2)
+  
+  penalty <- lambda * sum(beta^2)
+  
+  loss <- rss + penalty
+  
+  return(loss)
+}
+
+### Toy Example
+X_toy <- matrix(c(1, 2, 2, 3, 3, 4),nrow = 3,byrow = TRUE)
+
+y_toy <- c(1, 2, 3)
+
+beta_toy <- c(0.5, 0.5)
+
+ridge_loss(beta_toy, X_toy, y_toy, lambda = 1)
+```
+(c)
+```{r}
+lambdas <- c(0.01, 0.1, 1, 10)
+p <- ncol(X_scaled)
+beta_init <- rep(0, p)
+results <- matrix(
+  NA,
+  nrow = length(lambdas),
+  ncol = p
+)
+colnames(results) <- colnames(X_scaled)
+rownames(results) <- paste0("lambda=", lambdas)
+for (i in seq_along(lambdas)) {
+  fit <- optim(
+    par = beta_init,
+    fn = ridge_loss,
+    X = X_scaled,
+    y = y_scaled,
+    lambda = lambdas[i]
+  )
+  results[i, ] <- fit$par
+}
+results
+```
+The coefficient estimates change as \(\lambda\) increases. In general, a larger value of \(\lambda\) imposes a stronger ridge penalty, so the coefficients are pulled toward zero. For example, the coefficient of rm decreases from about 0.433 when \(\lambda=0.01\) to about 0.356 when \(\lambda=10\). The coefficient of age also moves closer to zero, from about -0.037 to about 0.008. However, not every individual coefficient shrinks monotonically for these particular estimates. For example, the absolute values of rad, dis, and ptratio become larger for some values of \(\lambda\). Overall, the ridge penalty tends to reduce the size of the coefficient vector, but the movement of each individual coefficient can vary because the predictors are correlated.
+(d)
+```{r}
+apply(abs(results), 1, function(x) {
+  names(which.max(x))
+})
+```
+For each value of \(\lambda\), “rm” has the largest coefficient in absolute value, making it the most important predictor of median house value across all four ridge regression models.
+
+Question 2
+(a)
+```{r}
+set.seed(4210)
+# Number of repeated simulations
+B <- 1000
+# True regression coefficients
+true_beta <- c(
+  Intercept = 1,
+  x = 2,
+  t = 1,
+  "x:t" = -3
+)
+full_results <- matrix(
+  NA,
+  nrow = B,
+  ncol = 4
+)
+cc_results <- matrix(
+  NA,
+  nrow = B,
+  ncol = 4
+)
+colnames(full_results) <- names(true_beta)
+colnames(cc_results) <- names(true_beta)
+for (b in 1:B) {
+
+  x <- rnorm(1000)
+
+  t <- rbinom(
+    1000,
+    1,
+    pnorm(-x)
+  )
+
+  y_full <- rnorm(
+    1000,
+    mean = 1 + 2*x + t - 3*t*x,
+    sd = 2
+  )
+
+  r <- rbinom(
+    1000,
+    1,
+    pnorm(-x + 0.5*t)
+  )
+
+  y_obs <- y_full
+  y_obs[r == 1] <- NA
+ 
+  fit_full <- lm(y_full ~ x * t)
+
+  fit_cc <- lm(y_obs ~ x * t)
+
+  full_results[b, ] <- coef(fit_full)
+  cc_results[b, ] <- coef(fit_cc)
+}
+
+full_mean <- colMeans(full_results)
+cc_mean <- colMeans(cc_results)
+
+full_bias <- full_mean - true_beta
+cc_bias <- cc_mean - true_beta
+
+full_sd <- apply(full_results, 2, sd)
+cc_sd <- apply(cc_results, 2, sd)
+
+comparison <- data.frame(
+  True = true_beta,
+  Full_Mean = full_mean,
+  Full_Bias = full_bias,
+  Full_SD = full_sd,
+  CC_Mean = cc_mean,
+  CC_Bias = cc_bias,
+  CC_SD = cc_sd
+)
+
+comparison
+```
+The repeated simulation shows that the complete-case regression estimates are very close to the true coefficients. For example, the mean complete-case estimates are approximately 1.001, 1.999, 0.998, and -2.999, compared with the true values 1, 2, 1, and -3. The biases are therefore very small, suggesting that the missing data do not introduce substantial bias in the coefficient estimates. However, the standard deviations of the complete-case estimates are noticeably larger than those from the full-data regression. For example, the standard deviation of the interaction coefficient increases from about 0.152 under the full data to about 0.345 under complete-case analysis. Thus, the main effect of the missing data is a loss of efficiency and precision rather than substantial bias.
+
+(b)
+```{r}
+em_regression <- function(x, t, y_obs,
+                          tol = 1e-6,
+                          max_iter = 1000) {
+  
+  X <- cbind(1, x, t, x * t)
+  
+  obs <- !is.na(y_obs)
+  missing <- is.na(y_obs)
+  
+  fit_init <- lm(y_obs[obs] ~ x[obs] * t[obs])
+  
+  beta <- coef(fit_init)
+  sigma2 <- mean(residuals(fit_init)^2)
+  
+  for (iter in 1:max_iter) {
+    
+    beta_old <- beta
+    sigma2_old <- sigma2
+    
+    # E-step
+    mu_old <- as.vector(X %*% beta_old)
+    
+    y_tilde <- y_obs
+    y_tilde[missing] <- mu_old[missing]
+    
+    # M-step: update beta
+    beta <- solve(
+      t(X) %*% X,
+      t(X) %*% y_tilde
+    )
+    mu_new <- as.vector(X %*% beta)
+    
+    expected_sq_resid <- numeric(length(y_obs))
+    
+    expected_sq_resid[obs] <-
+      (y_obs[obs] - mu_new[obs])^2
+    
+    expected_sq_resid[missing] <-
+      sigma2_old +
+      (mu_old[missing] - mu_new[missing])^2
+    
+    sigma2 <- mean(expected_sq_resid)
+    if (
+      max(abs(beta - beta_old)) < tol &&
+      abs(sigma2 - sigma2_old) < tol
+    ) {
+      break
+    }
+  }
+  
+  return(
+    list(
+      beta = beta,
+      sigma2 = sigma2,
+      iterations = iter
+    )
+  )
+}
+
+
+set.seed(4210)
+
+B <- 1000
+
+true_beta <- c(
+  Intercept = 1,
+  x = 2,
+  t = 1,
+  "x:t" = -3
+)
+
+em_results <- matrix(
+  NA,
+  nrow = B,
+  ncol = 4
+)
+
+colnames(em_results) <- names(true_beta)
+
+for (b in 1:B) {
+  
+  x <- rnorm(1000)
+  
+  t <- rbinom(
+    1000,
+    1,
+    pnorm(-x)
+  )
+  
+  y_full <- rnorm(
+    1000,
+    mean = 1 + 2*x + t - 3*t*x,
+    sd = 2
+  )
+  
+  r <- rbinom(
+    1000,
+    1,
+    pnorm(-x + 0.5*t)
+  )
+  
+  y_obs <- y_full
+  y_obs[r == 1] <- NA
+  
+  fit_em <- em_regression(
+    x,
+    t,
+    y_obs
+  )
+  
+  em_results[b, ] <- fit_em$beta
+}
+
+
+em_mean <- colMeans(em_results)
+
+em_bias <- em_mean - true_beta
+
+em_sd <- apply(
+  em_results,
+  2,
+  sd
+)
+
+em_summary <- data.frame(
+  True = true_beta,
+  EM_Mean = em_mean,
+  EM_Bias = em_bias,
+  EM_SD = em_sd
+)
+
+em_summary
+
+
+comparison_em_cc <- data.frame(
+  True = true_beta,
+  
+  CC_Mean = colMeans(cc_results),
+  CC_Bias = colMeans(cc_results) - true_beta,
+  CC_SD = apply(cc_results, 2, sd),
+  
+  EM_Mean = colMeans(em_results),
+  EM_Bias = colMeans(em_results) - true_beta,
+  EM_SD = apply(em_results, 2, sd)
+)
+
+comparison_em_cc
+```
+
+The EM estimates are essentially identical to the complete-case estimates. Across the repeated simulations, the EM and complete-case methods have the same mean estimates, biases, and sampling standard deviations. This occurs because only the response variable is missing, while the covariates \(x\) and \(t\) are fully observed. For an observation with a missing response, integrating over the missing \(Y\) contributes no additional information about the regression coefficients. In the E-step, the missing responses are replaced by their conditional expectations under the current model, and the EM algorithm ultimately converges to the same maximum likelihood estimates as the complete-case regression. Therefore, accounting for the missing responses using EM does not change the inference for the regression coefficients in this setting.
+
+Question 3
+(a)
+
+```{r}
+set.seed(4210)
+
+n <- 200
+K <- 2
+
+mu_true <- c(-2, 2)
+pi_true <- c(0.4, 0.6)
+sigma2_true <- 1
+
+z <- sample(
+  1:K,
+  size = n,
+  replace = TRUE,
+  prob = pi_true
+)
+
+y <- rnorm(
+  n,
+  mean = mu_true[z],
+  sd = sqrt(sigma2_true)
+)
+
+hist(
+  y,
+  breaks = 30,
+  probability = TRUE,
+  main = "Histogram of Simulated Gaussian Mixture Data",
+  xlab = "y"
+)
+```
+The histogram shows a clear bimodal pattern, with one group centered around -2 and another around 2. This is consistent with the two Gaussian components used to generate the data.
+
+(b)
+```{r}
+E_step <- function(y, pi, mu, sigma2) {
+  
+  n <- length(y)
+  K <- length(pi)
+  
+  gamma <- matrix(0, nrow = n, ncol = K)
+  
+  for (k in 1:K) {
+    
+    gamma[, k] <- pi[k] * dnorm(
+      y,
+      mean = mu[k],
+      sd = sqrt(sigma2)
+    )
+  }
+  
+  gamma <- gamma / rowSums(gamma)
+  
+  return(gamma)
+}
+pi_test <- c(0.5, 0.5)
+mu_test <- c(-1, 1)
+sigma2_test <- 1
+
+gamma_test <- E_step(
+  y,
+  pi_test,
+  mu_test,
+  sigma2_test
+)
+
+head(gamma_test)
+```
+(c)
+```{r}
+M_step <- function(y, gamma) {
+  
+  n <- length(y)
+  K <- ncol(gamma)
+  Nk <- colSums(gamma)
+  pi_new <- Nk / n
+  mu_new <- numeric(K)
+  
+  for (k in 1:K) {
+    mu_new[k] <- sum(gamma[, k] * y) / Nk[k]
+  }
+  sigma2_new <- 0
+  
+  for (k in 1:K) {
+    sigma2_new <- sigma2_new +
+      sum(gamma[, k] * (y - mu_new[k])^2)
+  }
+  
+  sigma2_new <- sigma2_new / n
+  
+  return(
+    list(
+      pi = pi_new,
+      mu = mu_new,
+      sigma2 = sigma2_new
+    )
+  )
+}
+m_test <- M_step(y, gamma_test)
+
+m_test$pi
+m_test$mu
+m_test$sigma2
+```
+
+(d)
+```{r}
+EM_gaussian_mixture <- function(y, K = 2,
+                                tol = 1e-6,
+                                max_iter = 1000) {
+  
+  pi <- rep(1 / K, K)
+  mu <- quantile(y, probs = seq(0.25, 0.75, length.out = K))
+  sigma2 <- var(y)
+  
+  for (iter in 1:max_iter) {
+    
+    pi_old <- pi
+    mu_old <- mu
+    sigma2_old <- sigma2
+    
+    # E-step
+    gamma <- E_step(
+      y,
+      pi,
+      mu,
+      sigma2
+    )
+    
+    # M-step
+    update <- M_step(
+      y,
+      gamma
+    )
+    
+    pi <- update$pi
+    mu <- update$mu
+    sigma2 <- update$sigma2
+    
+  
+    change <- max(
+      abs(pi - pi_old),
+      abs(mu - mu_old),
+      abs(sigma2 - sigma2_old)
+    )
+    
+    if (change < tol) {
+      break
+    }
+  }
+  
+  ord <- order(mu)
+  
+  pi <- pi[ord]
+  mu <- mu[ord]
+  gamma <- gamma[, ord]
+  
+  return(
+    list(
+      pi = pi,
+      mu = mu,
+      sigma2 = sigma2,
+      gamma = gamma,
+      iterations = iter
+    )
+  )
+}
+fit_em <- EM_gaussian_mixture(
+  y,
+  K = 2
+)
+
+fit_em$pi
+fit_em$mu
+fit_em$sigma2
+fit_em$iterations
+comparison <- data.frame(
+  Parameter = c(
+    "pi1",
+    "pi2",
+    "mu1",
+    "mu2",
+    "sigma2"
+  ),
+  
+  True = c(
+    0.4,
+    0.6,
+    -2,
+    2,
+    1
+  ),
+  
+  Estimated = c(
+    fit_em$pi,
+    fit_em$mu,
+    fit_em$sigma2
+  )
+)
+
+comparison
+```
+The EM algorithm converged after 13 iterations. The estimated mixture weights are approximately 0.405 and 0.595, which are very close to the true values 0.4 and 0.6. The estimated component means are approximately -1.901 and 2.038, also close to the true means -2 and 2. The estimated shared variance is about 0.795, compared with the true value 1. Overall, the EM algorithm recovers the true mixture parameters reasonably well.
+
+(e)
+```{r}
+hist(
+  y,
+  breaks = 20,
+  probability = TRUE,
+  main = "Histogram with Fitted Mixture Density",
+  xlab = "y"
+)
+
+x_grid <- seq(
+  min(y) - 1,
+  max(y) + 1,
+  length.out = 500
+)
+
+fitted_density <-
+  fit_em$pi[1] *
+  dnorm(
+    x_grid,
+    mean = fit_em$mu[1],
+    sd = sqrt(fit_em$sigma2)
+  ) +
+  fit_em$pi[2] *
+  dnorm(
+    x_grid,
+    mean = fit_em$mu[2],
+    sd = sqrt(fit_em$sigma2)
+  )
+
+lines(
+  x_grid,
+  fitted_density,
+  lwd = 2
+)
+```
+Yes, the fitted Gaussian mixture captures the two subpopulations well. The fitted density has two clear modes, one centered near -2 and the other near 2, which agree with the two groups visible in the histogram. Overall, the fitted mixture provides a good representation of the simulated data.
+
+(f)
+```{r}
+library(nflreadr)
+library(tidyverse)
+library(mclust)
+
+dat_NFL <- load_player_stats(2023) %>%
+  filter(position == "QB") %>%
+  group_by(player_name) %>%
+  summarise(
+    passing_yards = sum(passing_yards, na.rm = TRUE),
+    passing_tds = sum(passing_tds, na.rm = TRUE),
+    interceptions = sum(passing_interceptions, na.rm = TRUE),
+    rushing_yards = sum(rushing_yards, na.rm = TRUE),
+    rushing_tds = sum(rushing_tds, na.rm = TRUE)
+  )
+
+X_NFL <- dat_NFL %>%
+  select(
+    passing_yards,
+    passing_tds,
+    interceptions,
+    rushing_yards,
+    rushing_tds
+  )
+X_scaled <- scale(X_NFL)
+
+fit_NFL <- Mclust(
+  X_scaled,
+  G = 1:6
+)
+
+summary(fit_NFL)
+fit_NFL$G
+plot(
+  fit_NFL,
+  what = "BIC"
+)
+dat_NFL$cluster <- fit_NFL$classification
+
+dat_NFL %>%
+  arrange(cluster)
+
+cluster_summary <- dat_NFL %>%
+  group_by(cluster) %>%
+  summarise(
+    n = n(),
+    avg_passing_yards = mean(passing_yards),
+    avg_passing_tds = mean(passing_tds),
+    avg_interceptions = mean(interceptions),
+    avg_rushing_yards = mean(rushing_yards),
+    avg_rushing_tds = mean(rushing_tds)
+  )
+
+cluster_summary
+print(cluster_summary, width = Inf)
+```
+Using BIC as the model selection criterion, the Gaussian mixture model selected five clusters. The clusters have meaningful interpretations based on quarterback production and playing style. Cluster 1 consists mainly of very low-usage quarterbacks with little passing or rushing production. Cluster 2 contains quarterbacks with moderate passing production. Cluster 3 also has relatively low passing production but a higher interception rate than Cluster 1. Cluster 4 represents high-volume passing quarterbacks, with the highest average passing yards and passing touchdowns. Cluster 5 also contains high-production quarterbacks, but it is distinguished by much higher rushing yards and rushing touchdowns, suggesting a group of dual-threat quarterbacks. Overall, the five clusters separate quarterbacks by both overall production level and style of play.
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r cars}
+summary(cars)
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
