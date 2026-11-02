@@ -8,6 +8,7 @@ ifeval_binary <- read.csv("Your data doc address")
 
 summary(ifeval_meta)
 summary(ifeval_binary)
+
 ## Continu your code
 
-gshxaihxaxa
+### …………
