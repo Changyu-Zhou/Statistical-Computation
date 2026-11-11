@@ -302,5 +302,4 @@ family_rate <- aggregate(success ~ model_name + instruction_family,
 
 joined_family 
 
-family_rate 56465
-123
+family_rate
