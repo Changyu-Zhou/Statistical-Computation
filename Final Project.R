@@ -258,3 +258,48 @@ p3 <- ggplot(
   plot_theme
 
 print(p3)
+
+#### Plot 4：相邻名次差异（粗线 = 95% 区间，细线 = Bonferroni 区间）
+adjacent$pair <- factor(paste(adjacent$model_a, "vs", adjacent$model_b),
+                        levels = rev(paste(adjacent$model_a, "vs", adjacent$model_b)))
+
+p4 <- ggplot(adjacent, aes(y = pair)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_segment(aes(x = bonf_lower, xend = bonf_upper, yend = pair), color = "grey65") +
+  geom_segment(aes(x = ci_lower, xend = ci_upper, yend = pair),
+               color = "#2C7FB8", linewidth = 2) +
+  geom_point(aes(x = diff_pp), color = "#D95F02", size = 2.8) +
+  labs(title = "Accuracy Differences Between Adjacent Ranks",
+       x = "Difference (percentage points)", y = NULL) +
+  plot_theme
+
+print(p4)
+
+#########################################
+scores <- as.matrix(ifeval_binary[, 2:535])
+
+binary_long <- data.frame(
+  model_name = rep(ifeval_binary$model_name, times = ncol(scores)),
+  item_id    = rep(colnames(scores), each = nrow(scores)),
+  success    = as.vector(scores)
+)
+
+
+length(unique(binary_long$item_id))                               # 应为 534
+length(unique(ifeval_meta$item_id))                               # 应为 534
+length(intersect(binary_long$item_id, ifeval_meta$item_id))       # 应为 534
+
+joined <- merge(
+  binary_long,
+  ifeval_meta[, c("item_id", "instruction_id", "instruction_family")],
+  by = "item_id"
+)
+nrow(joined)    # 应为 122 × 816 = 99,552
+
+joined_family <- unique(joined[, c("model_name", "item_id", "instruction_family", "success")])
+family_rate <- aggregate(success ~ model_name + instruction_family,
+                         data = joined_family, FUN = mean)
+
+joined_family 
+
+family_rate 
