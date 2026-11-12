@@ -275,31 +275,114 @@ p4 <- ggplot(adjacent, aes(y = pair)) +
 
 print(p4)
 
-#########################################
-scores <- as.matrix(ifeval_binary[, 2:535])
 
-binary_long <- data.frame(
-  model_name = rep(ifeval_binary$model_name, times = ncol(scores)),
-  item_id    = rep(colnames(scores), each = nrow(scores)),
-  success    = as.vector(scores)
+
+#################################################################################################Stage 2
+ifeval_meta_total <- read.csv()
+ifeval_meta_total 
+### 1. 每个提示的大类指示变量，按 scores 的列顺序排列
+fam_cols  <- grep("^family_", names(ifeval_meta_total), value = TRUE)
+fam_names <- sub("^family_", "", fam_cols)
+
+prompt_fam <- unique(ifeval_meta_total[, c("item_id", fam_cols)])
+prompt_fam <- prompt_fam[match(colnames(scores), prompt_fam$item_id), ]
+stopifnot(!anyNA(prompt_fam$item_id))
+
+F_mat <- as.matrix(prompt_fam[, fam_cols])           # 534 个提示 x 9 个大类
+colnames(F_mat) <- fam_names
+
+### 2. 每个大类的提示数（一个提示可属于多个大类，所以总和 > 534）
+n_prompts <- colSums(F_mat)
+print(sort(n_prompts, decreasing = TRUE))
+
+### 3. 模型 x 大类成功率 = 在"包含该类要求的提示"上成功的比例
+# scores %*% F_mat：每个模型在每个大类中成功的提示数；再除以该类的提示数
+rate_all <- sweep(scores %*% F_mat, 2, n_prompts, "/")   # 122 x 9，全部模型
+rownames(rate_all) <- model_names
+
+rate <- rate_all[top15_names, ]                          # 前 15 个模型
+print(round(100 * rate, 1))
+
+### 4. 热力图：行按整体准确率排序，列按难度排序（最难在左）
+fam_order <- names(sort(colMeans(rate)))
+heat <- data.frame(
+  model  = rep(top15_names, times = length(fam_names)),
+  family = rep(fam_names, each = length(top15_names)),
+  rate   = 100 * as.vector(rate)
 )
+heat$model  <- factor(heat$model, levels = rev(top15_names))
+heat$family <- factor(heat$family, levels = fam_order,
+                      labels = paste0(fam_order, "\n(n=", n_prompts[fam_order], ")"))
 
+p_heat <- ggplot(heat, aes(x = family, y = model, fill = rate)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.0f", rate)), size = 3) +
+  scale_fill_distiller(palette = "YlGnBu", direction = 1, name = "Success (%)") +
+  labs(title = "Prompt-level Success Rate by Instruction Family",
+       subtitle = "Top 15 models; a prompt can belong to several families",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid = element_blank(),
+        plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5))
+print(p_heat)
 
-length(unique(binary_long$item_id))                               # 应为 534
-length(unique(ifeval_meta$item_id))                               # 应为 534
-length(intersect(binary_long$item_id, ifeval_meta$item_id))       # 应为 534
+### 5. 各大类的领先者是否可靠：复用阶段一的 Bootstrap 重抽样
+# 每行一个提示：前 9 列是大类指示变量，后 15 列是各模型的 0/1 结果
+S <- t(scores[match(top15_names, model_names), ])      # 534 个提示 x 15 个模型
+boot_data <- cbind(F_mat, S)
 
-joined <- merge(
-  binary_long,
-  ifeval_meta[, c("item_id", "instruction_id", "instruction_family")],
-  by = "item_id"
+fam_stat <- function(dat, i) {
+  Fi <- dat[i, 1:9]
+  Si <- dat[i, -(1:9)]
+  as.vector(t(Fi) %*% Si / colSums(Fi))   # 9 个大类 x 15 个模型的成功率
+}
+
+# 不重新抽样：取出阶段一 boot_result 每次用过的提示行号，在同一批重抽样上计算
+idx <- boot.array(boot_result, indices = TRUE)   # 每行 = 阶段一一次重抽样的 534 个行号
+B   <- nrow(idx)
+arr <- array(NA_real_, dim = c(B, 9, 15))        # 次数 x 大类 x 模型
+for (b in seq_len(B)) arr[b, , ] <- fam_stat(boot_data, idx[b, ])
+
+# 每次重抽样中，各大类成功率最高的是哪个模型
+lead_freq <- sapply(1:9, function(r)
+  tabulate(apply(arr[, r, ], 1, which.max), nbins = 15) / B)
+dimnames(lead_freq) <- list(top15_names, fam_names)
+
+# 汇总表：每个大类的观测领先者、它排第一的频率，以及整体第一名排第一的频率
+leader_idx <- apply(rate, 2, which.max)                # 每个大类观测到的第一名
+leader_table <- data.frame(
+  family                = fam_names,
+  n_prompts             = n_prompts,
+  observed_leader       = top15_names[leader_idx],
+  leader_rate_pct       = 100 * apply(rate, 2, max),
+  leader_freq_pct       = 100 * lead_freq[cbind(leader_idx, 1:9)],
+  overall_top1_freq_pct = 100 * lead_freq[top15_names[1], ]
 )
-nrow(joined)    # 应为 122 × 816 = 99,552
+leader_table <- leader_table[order(leader_table$leader_freq_pct), ]
+print(leader_table, digits = 3, row.names = FALSE)
 
-joined_family <- unique(joined[, c("model_name", "item_id", "instruction_family", "success")])
-family_rate <- aggregate(success ~ model_name + instruction_family,
-                         data = joined_family, FUN = mean)
 
-joined_family 
+### 6. 层次聚类：模型的错误特征（9 个大类的失败率）
+err <- 1 - rate
 
-family_rate
+# 7a. 直接用失败率：同时反映整体水平和强弱形状
+hc_raw <- hclust(dist(err), method = "ward.D2")
+
+# 7b. 减去每个模型自己的平均失败率：只看相对强弱的"形状"
+err_c <- err - rowMeans(err)
+hc_shape <- hclust(dist(err_c), method = "ward.D2")
+
+par(mfrow = c(1, 2), mar = c(2, 2, 3, 1))
+plot(hc_raw,   hang = -1, cex = 0.6, main = "Error profile (raw)",      xlab = "", sub = "")
+plot(hc_shape, hang = -1, cex = 0.6, main = "Error profile (centered)", xlab = "", sub = "")
+par(mfrow = c(1, 1))
+
+# 看树状图后决定组数，这里先取 3 组
+print(cutree(hc_raw, k = 3))
+print(cutree(hc_shape, k = 3))
+
+# 每组在各大类上的平均失败率（%），用于解释每组的特点
+cluster_profile <- aggregate(100 * err, by = list(cluster = cutree(hc_shape, k = 3)), FUN = mean)
+print(cluster_profile, digits = 3)
