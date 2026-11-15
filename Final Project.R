@@ -386,3 +386,4 @@ print(cutree(hc_shape, k = 3))
 # 每组在各大类上的平均失败率（%），用于解释每组的特点
 cluster_profile <- aggregate(100 * err, by = list(cluster = cutree(hc_shape, k = 3)), FUN = mean)
 print(cluster_profile, digits = 3)
+                    
