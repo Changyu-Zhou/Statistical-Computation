@@ -278,112 +278,882 @@ print(p4)
 
 
 #################################################################################################Stage 2
-ifeval_meta_total <- read.csv()
-ifeval_meta_total 
-### 1. 每个提示的大类指示变量，按 scores 的列顺序排列
-fam_cols  <- grep("^family_", names(ifeval_meta_total), value = TRUE)
-fam_names <- sub("^family_", "", fam_cols)
 
-prompt_fam <- unique(ifeval_meta_total[, c("item_id", fam_cols)])
-prompt_fam <- prompt_fam[match(colnames(scores), prompt_fam$item_id), ]
-stopifnot(!anyNA(prompt_fam$item_id))
+# Stage 2: Subgroup Heterogeneity and Error-Profile Clustering
+# 可单独执行；若先执行 Stage 1（有 boot_result），会自动沿用 Stage 1 的 Bootstrap 重抽样
 
-F_mat <- as.matrix(prompt_fam[, fam_cols])           # 534 个提示 x 9 个大类
-colnames(F_mat) <- fam_names
+# ============================================================
+# Setup（让 Stage 2 可以单独执行）
+# ============================================================
 
-### 2. 每个大类的提示数（一个提示可属于多个大类，所以总和 > 534）
-n_prompts <- colSums(F_mat)
-print(sort(n_prompts, decreasing = TRUE))
+library(ggplot2)
+library(boot)
+ifeval_meta   <- read.csv("Data/openeval_item_instruction_metadata_long.csv")
+ifeval_binary <- read.csv("Data/openeval_ifeval_only_binary_matrix.csv")
 
-### 3. 模型 x 大类成功率 = 在"包含该类要求的提示"上成功的比例
-# scores %*% F_mat：每个模型在每个大类中成功的提示数；再除以该类的提示数
-rate_all <- sweep(scores %*% F_mat, 2, n_prompts, "/")   # 122 x 9，全部模型
-rownames(rate_all) <- model_names
-
-rate <- rate_all[top15_names, ]                          # 前 15 个模型
-print(round(100 * rate, 1))
-
-### 4. 热力图：行按整体准确率排序，列按难度排序（最难在左）
-fam_order <- names(sort(colMeans(rate)))
-heat <- data.frame(
-  model  = rep(top15_names, times = length(fam_names)),
-  family = rep(fam_names, each = length(top15_names)),
-  rate   = 100 * as.vector(rate)
+# Stage 2 用到 Stage 1 的 stability_sorted（依观察准确率排序的模型名单）
+stability_sorted <- data.frame(
+  model_name   = as.character(ifeval_binary$model_name),
+  accuracy_pct = 100 * rowMeans(ifeval_binary[, 2:535])
 )
-heat$model  <- factor(heat$model, levels = rev(top15_names))
-heat$family <- factor(heat$family, levels = fam_order,
-                      labels = paste0(fam_order, "\n(n=", n_prompts[fam_order], ")"))
+stability_sorted <- stability_sorted[order(stability_sorted$accuracy_pct, decreasing = TRUE), ]
 
-p_heat <- ggplot(heat, aes(x = family, y = model, fill = rate)) +
-  geom_tile(color = "white") +
-  geom_text(aes(label = sprintf("%.0f", rate)), size = 3) +
-  scale_fill_distiller(palette = "YlGnBu", direction = 1, name = "Success (%)") +
-  labs(title = "Prompt-level Success Rate by Instruction Family",
-       subtitle = "Top 15 models; a prompt can belong to several families",
-       x = NULL, y = NULL) +
-  theme_minimal(base_size = 11) +
-  theme(axis.text.x = element_text(angle = 45, hjust = 1),
-        panel.grid = element_blank(),
-        plot.title = element_text(hjust = 0.5),
-        plot.subtitle = element_text(hjust = 0.5))
-print(p_heat)
 
-### 5. 各大类的领先者是否可靠：复用阶段一的 Bootstrap 重抽样
-# 每行一个提示：前 9 列是大类指示变量，后 15 列是各模型的 0/1 结果
-S <- t(scores[match(top15_names, model_names), ])      # 534 个提示 x 15 个模型
-boot_data <- cbind(F_mat, S)
+# ============================================================
+# Part 3. Stage 2：分组异质性与错误型态分群
+# ============================================================
+#
+# 研究问题：顶尖模型是否在每一类指令上都领先，还是各有擅长与不擅长的类别？
+#
+# 分析逻辑：
+#
+# 1. **问题（3.1）**：结果只记录整题是否全部通过。多指令 prompt 失败时，不知道是哪一条指令没过；若直接算进每一类，一类的失败会「传染」给同题的其他类。
+# 2. **验证假设（3.2）**：检验同一题的各条指令是否近似独立。
+# 3. **方法（3.3–3.4）**：在独立假设下，用 EM 把多指令题的失败按概率分摊给各条指令，用全部 534 题估计「模型 × 类别」的指令层级成功率；不确定性用 paired clustered bootstrap。
+# 4. **分析（3.5–3.7）**：以 EM 估计值做 heatmap、错误型态分群、「是否全面领先」的检定。
+# 5. **验证（3.8–3.9）**：与单一指令版（不需假设）、重叠版（有失败传染）比较；并检查资料异常值对结论的影响。
+# 6. **附录 A**：以 k-means 检查分群结果是否受演算法影响。
+#
 
-fam_stat <- function(dat, i) {
-  Fi <- dat[i, 1:9]
-  Si <- dat[i, -(1:9)]
-  as.vector(t(Fi) %*% Si / colSums(Fi))   # 9 个大类 x 15 个模型的成功率
+# ----------------------------------------
+# 3.0 数据准备、抽样设定与工具函数
+# ----------------------------------------
+
+# Stage 2 使用的模型组合：默认与 Stage 1 相同（观察准确率前 15 名）
+# 若团队改用其他组合，只要修改这一行
+panel_models <- as.character(stability_sorted$model_name[1:15])
+
+# 0/1 矩阵：行 = 模型，列 = prompt
+Y <- as.matrix(ifeval_binary[, 2:535])
+rownames(Y) <- as.character(ifeval_binary$model_name)
+item_ids <- colnames(Y)
+stopifnot(all(panel_models %in% rownames(Y)))
+
+# 每个 prompt 的指令数
+n_instr <- as.integer(table(ifeval_meta$item_id)[item_ids])
+names(n_instr) <- item_ids
+is_single <- n_instr == 1
+
+families <- sort(unique(ifeval_meta$instruction_family))
+
+# prompt × 类别 的归属矩阵（TRUE/FALSE；同一 prompt 有两条同类指令只算一次）
+item_family <- unique(ifeval_meta[, c("item_id", "instruction_family")])
+Z <- unclass(table(
+  factor(item_family$item_id, levels = item_ids),
+  factor(item_family$instruction_family, levels = families)
+)) > 0
+stopifnot(identical(rownames(Z), item_ids))
+
+# prompt × 类别 的指令条数（不去重：两条 keywords 记 2）
+C_count <- unclass(table(
+  factor(ifeval_meta$item_id, levels = item_ids),
+  factor(ifeval_meta$instruction_family, levels = families)
+))
+
+# 每一类对应的 prompt（列索引）
+items_single  <- lapply(families, function(f) which(Z[, f] & is_single))
+items_overlap <- lapply(families, function(f) which(Z[, f]))
+names(items_single)  <- families
+names(items_overlap) <- families
+
+n_single   <- sapply(items_single, length)    # 单一指令 prompt 数
+n_overlap  <- sapply(items_overlap, length)   # 含该类指令的 prompt 数
+n_inst_fam <- colSums(C_count)                # 该类的指令总条数（EM 使用）
+
+n_table <- data.frame(
+  family         = families,
+  n_single       = as.vector(n_single),
+  n_overlap      = as.vector(n_overlap),
+  n_instructions = as.vector(n_inst_fam)
+)
+n_table[order(-n_table$n_instructions), ]
+
+
+# 「模型 × 类别」成功率；w = 每个 prompt 的权重（Bootstrap 中被抽到的次数）
+family_rates <- function(Y, items_list, w = rep(1, ncol(Y))) {
+  out <- sapply(items_list, function(idx) {
+    as.vector(Y[, idx, drop = FALSE] %*% w[idx]) / sum(w[idx])
+  })
+  rownames(out) <- rownames(Y)
+  out
 }
 
-# 不重新抽样：取出阶段一 boot_result 每次用过的提示行号，在同一批重抽样上计算
-idx <- boot.array(boot_result, indices = TRUE)   # 每行 = 阶段一一次重抽样的 534 个行号
-B   <- nrow(idx)
-arr <- array(NA_real_, dim = c(B, 9, 15))        # 次数 x 大类 x 模型
-for (b in seq_len(B)) arr[b, , ] <- fam_stat(boot_data, idx[b, ])
+# 宽表 → 长表
+to_long <- function(mat) {
+  data.frame(
+    model_name = rep(rownames(mat), times = ncol(mat)),
+    family     = rep(colnames(mat), each = nrow(mat)),
+    value      = as.vector(mat),
+    stringsAsFactors = FALSE
+  )
+}
 
-# 每次重抽样中，各大类成功率最高的是哪个模型
-lead_freq <- sapply(1:9, function(r)
-  tabulate(apply(arr[, r, ], 1, which.max), nbins = 15) / B)
-dimnames(lead_freq) <- list(top15_names, fam_names)
+# 相对强弱：经验 logit 扣掉模型平均（整体能力）与类别平均（整体难度）后的残差
+# 正值 = 该模型在这类指令上比预期好；负值 = 比预期差
+relative_strength <- function(rate, n_vec) {
+  n_mat <- matrix(n_vec[colnames(rate)], nrow(rate), ncol(rate), byrow = TRUE)
+  succ  <- rate * n_mat
+  L <- log((succ + 0.5) / (n_mat - succ + 0.5))   # +0.5 平滑，避免 0% 或 100% 变成无限大
+  L <- sweep(L, 1, rowMeans(L))                   # 扣掉模型平均
+  L <- sweep(L, 2, colMeans(L))                   # 扣掉类别平均
+  L
+}
 
-# 汇总表：每个大类的观测领先者、它排第一的频率，以及整体第一名排第一的频率
-leader_idx <- apply(rate, 2, which.max)                # 每个大类观测到的第一名
-leader_table <- data.frame(
-  family                = fam_names,
-  n_prompts             = n_prompts,
-  observed_leader       = top15_names[leader_idx],
-  leader_rate_pct       = 100 * apply(rate, 2, max),
-  leader_freq_pct       = 100 * lead_freq[cbind(leader_idx, 1:9)],
-  overall_top1_freq_pct = 100 * lead_freq[top15_names[1], ]
+# Adjusted Rand Index：比较两种分群的一致程度（1 = 完全相同，0 = 与随机一样）
+adj_rand <- function(a, b) {
+  tab   <- table(a, b)
+  comb2 <- function(x) x * (x - 1) / 2
+  s  <- sum(comb2(tab))
+  sa <- sum(comb2(rowSums(tab)))
+  sb <- sum(comb2(colSums(tab)))
+  e  <- sa * sb / comb2(length(a))
+  (s - e) / ((sa + sb) / 2 - e)
+}
+
+heat_theme <- theme_minimal(base_size = 11) +
+  theme(
+    panel.grid    = element_blank(),
+    axis.text.x   = element_text(angle = 35, hjust = 1),
+    plot.title    = element_text(hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5)
+  )
+
+
+# Bootstrap 抽样设定：以 prompt 为单位重抽，所有模型、所有类别共用同一组（paired）
+# W 的每一行 = 一次 Bootstrap 中每个 prompt 被抽到的次数
+# 若已执行 Stage 1，直接沿用 Stage 1 的重抽样，两个阶段使用同一组 Bootstrap 样本
+B_boot <- 1000
+
+if (exists("boot_result")) {
+  W <- boot::boot.array(boot_result)
+  W <- W[seq_len(min(B_boot, nrow(W))), , drop = FALSE]
+  cat("沿用 Stage 1 的 Bootstrap 重抽样\n")
+} else {
+  set.seed(2026)
+  W <- t(rmultinom(B_boot, size = ncol(Y), prob = rep(1 / ncol(Y), ncol(Y))))
+  cat("Stage 1 未执行，另行重抽样（seed = 2026）\n")
+}
+B_boot <- nrow(W)
+stopifnot(ncol(W) == ncol(Y))
+
+# 单一指令版的 Bootstrap（计算很快，供 3.2 与 3.8 使用）
+boot_single <- array(NA_real_, dim = c(B_boot, nrow(Y), length(families)),
+                     dimnames = list(NULL, rownames(Y), families))
+boot_n_single <- matrix(NA_real_, B_boot, length(families),
+                        dimnames = list(NULL, families))
+for (f in families) {
+  idx <- items_single[[f]]
+  num <- W[, idx, drop = FALSE] %*% t(Y[, idx, drop = FALSE])   # B × 模型数
+  den <- rowSums(W[, idx, drop = FALSE])
+  boot_single[, , f]  <- num / den
+  boot_n_single[, f]  <- den
+}
+stopifnot(!anyNA(boot_single))
+
+
+# ----------------------------------------
+# 3.1 问题：失败传染
+# ----------------------------------------
+#
+# 单一指令版只用只有一条指令的 prompt（失败可明确归因，但只用到 305 题）；重叠版用所有含该类指令的 prompt（用到全部题目，但同题其他指令的失败也被算进来）。
+
+rate_single  <- family_rates(Y, items_single)
+rate_overlap <- family_rates(Y, items_overlap)
+
+# 每一类：全部 122 个模型的平均成功率
+contagion <- data.frame(
+  family            = families,
+  multi_share       = sapply(items_overlap, function(idx) mean(n_instr[idx] > 1)),
+  single            = colMeans(rate_single),
+  overlap           = colMeans(rate_overlap),
+  diff_pp           = 100 * colMeans(rate_overlap - rate_single),
+  row.names = NULL
 )
-leader_table <- leader_table[order(leader_table$leader_freq_pct), ]
-print(leader_table, digits = 3, row.names = FALSE)
+print(contagion[order(contagion$diff_pp), ], digits = 3, row.names = FALSE)
+
+# 例子：deepseek-v3 的 keywords，按「同题是否也有 change_case」拆开
+ex <- "deepseek-v3"
+if (ex %in% rownames(Y)) {
+  kw      <- which(Z[, "keywords"])
+  kw_cc   <- kw[Z[kw, "change_case"]]
+  kw_nocc <- kw[!Z[kw, "change_case"]]
+  data.frame(
+    subset       = c("只有 keywords（单一指令）", "keywords，无 change_case",
+                     "keywords + change_case", "全部含 keywords（重叠版）"),
+    n_prompts    = c(length(items_single$keywords), length(kw_nocc), length(kw_cc), length(kw)),
+    success_rate = round(c(mean(Y[ex, items_single$keywords]), mean(Y[ex, kw_nocc]),
+                           mean(Y[ex, kw_cc]), mean(Y[ex, kw])), 3)
+  )
+}
 
 
-### 6. 层次聚类：模型的错误特征（9 个大类的失败率）
-err <- 1 - rate
+# ----------------------------------------
+# 3.2 检验独立假设
+# ----------------------------------------
+#
+# 若同一题的各条指令互不影响，多指令 prompt 的通过率 = 各条指令成功率相乘。用单一指令版估计各类成功率，预测多指令 prompt 的通过率，与实际值比较。实际 − 预测接近 0，代表独立假设大致成立，这也是 3.3 EM 方法的前提。
 
-# 7a. 直接用失败率：同时反映整体水平和强弱形状
-hc_raw <- hclust(dist(err), method = "ward.D2")
+# 独立假设下的预测通过率：各条指令成功率相乘 = exp( log(p) %*% 条数 )
+predict_indep <- function(rate, n_vec) {
+  stopifnot(identical(colnames(rate), colnames(C_count)))
+  n_mat <- matrix(n_vec[colnames(rate)], nrow(rate), ncol(rate), byrow = TRUE)
+  p <- (rate * n_mat + 0.5) / (n_mat + 1)    # 平滑，避免 log(0)
+  exp(log(p) %*% t(C_count))                 # 模型 × prompt
+}
 
-# 7b. 减去每个模型自己的平均失败率：只看相对强弱的"形状"
-err_c <- err - rowMeans(err)
-hc_shape <- hclust(dist(err_c), method = "ward.D2")
+overall_acc <- rowMeans(Y)
+tier <- cut(overall_acc, breaks = c(-Inf, 0.5, 0.8, Inf), right = FALSE,
+            labels = c("weak (<0.5)", "mid (0.5-0.8)", "strong (>=0.8)"))
 
-par(mfrow = c(1, 2), mar = c(2, 2, 3, 1))
-plot(hc_raw,   hang = -1, cex = 0.6, main = "Error profile (raw)",      xlab = "", sub = "")
-plot(hc_shape, hang = -1, cex = 0.6, main = "Error profile (centered)", xlab = "", sub = "")
-par(mfrow = c(1, 1))
+pred_mat <- predict_indep(rate_single, n_single)
 
-# 看树状图后决定组数，这里先取 3 组
-print(cutree(hc_raw, k = 3))
-print(cutree(hc_shape, k = 3))
+independence <- do.call(rbind, lapply(2:3, function(kk) {
+  idx <- which(n_instr == kk)
+  do.call(rbind, lapply(c("all", levels(tier)), function(tr) {
+    rows <- if (tr == "all") rep(TRUE, nrow(Y)) else tier == tr
+    data.frame(
+      n_instructions  = kk,
+      tier            = tr,
+      n_models        = sum(rows),
+      n_prompts       = length(idx),
+      observed        = mean(Y[rows, idx]),
+      predicted_indep = mean(pred_mat[rows, idx])
+    )
+  }))
+}))
+independence$gap_pp <- 100 * (independence$observed - independence$predicted_indep)
+print(independence, digits = 3, row.names = FALSE)
 
-# 每组在各大类上的平均失败率（%），用于解释每组的特点
-cluster_profile <- aggregate(100 * err, by = list(cluster = cutree(hc_shape, k = 3)), FUN = mean)
-print(cluster_profile, digits = 3)
+# Bootstrap CI：实际 − 预测（全部模型平均）
+gap_boot <- t(sapply(seq_len(B_boot), function(b) {
+  w      <- W[b, ]
+  pred_b <- predict_indep(boot_single[b, , ], boot_n_single[b, ])
+  sapply(2:3, function(kk) {
+    idx <- which(n_instr == kk)
+    wk  <- w[idx]
+    sum((colMeans(Y[, idx, drop = FALSE]) - colMeans(pred_b[, idx, drop = FALSE])) * wk) / sum(wk)
+  })
+}))
+
+data.frame(
+  n_instructions = 2:3,
+  gap_pp   = round(independence$gap_pp[independence$tier == "all"], 2),
+  ci_lower = round(100 * apply(gap_boot, 2, quantile, 0.025), 2),
+  ci_upper = round(100 * apply(gap_boot, 2, quantile, 0.975), 2)
+)
+
+
+# ----------------------------------------
+# 3.3 EM：用全部 534 题估计指令层级成功率
+# ----------------------------------------
+#
+# 要估的参数：p[m, f] = 模型 m 做对一条 f 类指令的概率。
+#
+# - 观察到的：整题结果 Y（全部通过 = 1）。
+# - 缺失的：每一条指令各自是否通过。
+# - 假设：同一题的各条指令互相独立（3.2 支持），整题通过概率 = 各条指令 p 相乘。
+#
+# EM 反复执行两步直到收敛：
+#
+# - **E 步**：整题通过 → 每条指令都通过；整题失败 → 第 j 条仍通过的概率 = p_j × (1 − 其他指令 p 相乘) / (1 − 全部 p 相乘)，即把失败按概率分摊给各条指令。
+# - **M 步**：p[m, f] = 该类所有指令「预期通过数」÷ 该类指令数。
+#
+# 单一指令题没有歧义，会把 p 锚定住；多指令题通过分摊补充信息。为加快收敛，使用 SQUAREM 外插加速（每轮执行两次 EM 步，沿收敛方向外插后再执行一次 EM 步），收敛结果与一般 EM 相同。
+
+# w = 每个 prompt 的权重（Bootstrap 中被抽到的次数）；p_init = 起始值
+em_family_rates <- function(Y, meta, families, w = rep(1, ncol(Y)),
+                            p_init = NULL, tol = 1e-7, max_iter = 3000) {
+  inst_item <- match(meta$item_id, colnames(Y))               # 每条指令属于哪一题
+  inst_fam  <- match(meta$instruction_family, families)       # 每条指令属于哪一类
+  stopifnot(!anyNA(inst_item), !anyNA(inst_fam))
+
+  item_pos <- match(inst_item, sort(unique(inst_item)))       # rowsum 结果的列对应
+  w_inst   <- w[inst_item]                                    # 每条指令的权重 = 所属题目的权重
+  n_fam    <- as.vector(tapply(w_inst, factor(inst_fam, levels = seq_along(families)), sum))
+  fail     <- Y[, inst_item, drop = FALSE] == 0               # 模型 × 指令：所属题目失败
+
+  # 一次 EM 步
+  em_step <- function(p) {
+    P_inst   <- p[, inst_fam, drop = FALSE]                   # 模型 × 指令
+    log_prod <- rowsum(t(log(P_inst)), inst_item)             # 题 × 模型：log(全部通过概率)
+    prod_all <- exp(t(log_prod))[, item_pos, drop = FALSE]    # 模型 × 指令：所属题全部通过的概率
+    prod_oth <- prod_all / P_inst                             # 同题其他指令都通过的概率
+
+    # E 步：每条指令实际通过的期望值
+    EZ <- P_inst * (1 - prod_oth) / (1 - prod_all)
+    EZ[!fail] <- 1
+
+    # M 步：每个模型 × 类别的（加权）平均
+    num   <- t(rowsum(t(sweep(EZ, 2, w_inst, "*")), inst_fam))
+    p_new <- sweep(num, 2, n_fam, "/")
+    pmin(pmax(unname(p_new), 1e-6), 1 - 1e-6)                 # 避免刚好 0 或 1
+  }
+
+  p <- if (is.null(p_init)) {
+    matrix(0.8, nrow(Y), length(families))
+  } else {
+    unname(p_init)
+  }
+
+  # SQUAREM 加速
+  n_eval <- 0
+  converged <- FALSE
+  for (it in seq_len(max_iter)) {
+    p1 <- em_step(p)
+    p2 <- em_step(p1)
+    n_eval <- n_eval + 2
+    if (max(abs(p2 - p1)) < tol) {
+      p <- p2
+      converged <- TRUE
+      break
+    }
+    r <- p1 - p
+    v <- p2 - 2 * p1 + p
+    alpha <- if (sum(v^2) < 1e-20) -1 else min(-sqrt(sum(r^2)) / sqrt(sum(v^2)), -1)
+    p_ext <- pmin(pmax(p - 2 * alpha * r + alpha^2 * v, 1e-6), 1 - 1e-6)
+    p <- em_step(p_ext)
+    n_eval <- n_eval + 1
+  }
+
+  dimnames(p) <- list(rownames(Y), families)
+  list(p = p, n_eval = n_eval, converged = converged,
+       n_fam = setNames(n_fam, families))
+}
+
+
+em_fit  <- em_family_rates(Y, ifeval_meta, families)
+rate_em <- em_fit$p
+cat("EM 步数：", em_fit$n_eval, "  是否收敛：", em_fit$converged, "\n")
+
+# 配适检查：EM 预测的整题通过率 vs 实际通过率（依指令数）
+pred_prompt <- exp(log(rate_em) %*% t(C_count))   # 模型 × 题
+data.frame(
+  n_instructions = 1:3,
+  n_prompts = sapply(1:3, function(kk) sum(n_instr == kk)),
+  observed  = sapply(1:3, function(kk) mean(Y[, n_instr == kk])),
+  predicted = sapply(1:3, function(kk) mean(pred_prompt[, n_instr == kk]))
+)
+
+# 例子：deepseek-v3 的 keywords
+if (ex %in% rownames(Y)) {
+  round(c(single  = rate_single[ex, "keywords"],
+          overlap = rate_overlap[ex, "keywords"],
+          em      = rate_em[ex, "keywords"]), 3)
+}
+
+# 组合内模型的 EM 成功率
+round(rate_em[panel_models, ], 2)
+
+
+# ----------------------------------------
+# 3.4 Bootstrap：EM 估计值的 95% CI
+# ----------------------------------------
+#
+# 每一轮用 3.0 的同一组权重 W 重跑一次 EM（以原始估计值为起始值）。共 B_boot 轮，需要数分钟；chunk 设定了 `cache = TRUE`，之后重新 knit 不必重算。
+
+t_start <- Sys.time()
+
+boot_em <- array(NA_real_, dim = c(B_boot, nrow(Y), length(families)),
+                 dimnames = list(NULL, rownames(Y), families))
+boot_n_em <- matrix(NA_real_, B_boot, length(families),
+                    dimnames = list(NULL, families))
+em_converged <- logical(B_boot)
+
+for (b in seq_len(B_boot)) {
+  fit_b <- em_family_rates(Y, ifeval_meta, families, w = W[b, ], p_init = rate_em)
+  boot_em[b, , ]  <- fit_b$p
+  boot_n_em[b, ]  <- fit_b$n_fam
+  em_converged[b] <- fit_b$converged
+}
+
+cat("Bootstrap 轮数：", B_boot, "  全部收敛：", all(em_converged),
+    "  耗时：", round(as.numeric(difftime(Sys.time(), t_start, units = "mins")), 1), "分钟\n")
+
+
+em_ci_lo <- apply(boot_em, c(2, 3), quantile, probs = 0.025)
+em_ci_hi <- apply(boot_em, c(2, 3), quantile, probs = 0.975)
+
+cell_em <- to_long(rate_em)
+names(cell_em)[3] <- "rate"
+cell_em$ci_lower <- as.vector(em_ci_lo)
+cell_em$ci_upper <- as.vector(em_ci_hi)
+cell_em$n_instructions <- as.vector(n_inst_fam[cell_em$family])
+
+# 组合内模型：每一格的 EM 成功率与 95% CI
+cell_em_panel <- subset(cell_em, model_name %in% panel_models)
+cell_em_panel <- cell_em_panel[order(cell_em_panel$family, -cell_em_panel$rate), ]
+print(cell_em_panel, digits = 3, row.names = FALSE)
+
+
+# ----------------------------------------
+# 3.5 Heatmap：EM 成功率与相对强弱
+# ----------------------------------------
+#
+# 原始版里强模型每一格都高，只会重现整体排名；相对强弱版扣掉「模型整体能力」与「类别整体难度」后，才看得出各模型的专长与弱点。
+
+# 类别顺序：依组合内平均 EM 成功率，由难到易
+family_order  <- names(sort(colMeans(rate_em[panel_models, , drop = FALSE])))
+family_labels <- setNames(
+  paste0(family_order, " (n=", n_inst_fam[family_order], ")"),
+  family_order
+)
+
+# 画 heatmap 用的长表：模型依整体准确率排序（最高在上）
+heat_df <- function(mat) {
+  d <- to_long(mat[panel_models, family_order, drop = FALSE])
+  d$model_name <- factor(d$model_name, levels = rev(panel_models))
+  d$family     <- factor(d$family, levels = family_order,
+                         labels = family_labels[family_order])
+  d
+}
+
+
+# ----------------------------------------
+# Heatmap 1：EM 成功率
+# ----------------------------------------
+
+d_raw <- heat_df(rate_em)
+thr   <- mean(range(d_raw$value))   # 深色格子用白字
+
+p_heat_raw <- ggplot(d_raw, aes(x = family, y = model_name, fill = value)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", value), color = value > thr), size = 3) +
+  scale_fill_gradient(low = "#F7FBFF", high = "#08306B",
+                      limits = c(NA, 1), name = "Success") +
+  scale_color_manual(values = c(`TRUE` = "white", `FALSE` = "black"),
+                     guide = "none") +
+  labs(
+    title = "Instruction-level Success Rate by Family (EM, all prompts)",
+    subtitle = "n = number of instructions; columns ordered from hardest to easiest",
+    x = NULL, y = NULL
+  ) +
+  heat_theme
+
+print(p_heat_raw)
+
+
+# ----------------------------------------
+# Heatmap 2：相对强弱
+# ----------------------------------------
+
+rel_panel <- relative_strength(rate_em[panel_models, , drop = FALSE], n_inst_fam)
+lim <- max(abs(rel_panel))
+
+p_heat_rel <- ggplot(heat_df(rel_panel), aes(x = family, y = model_name, fill = value)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%+.1f", value)), size = 3) +
+  scale_fill_gradient2(low = "#B2182B", mid = "white", high = "#2166AC",
+                       midpoint = 0, limits = c(-lim, lim),
+                       name = "Relative\n(logit)") +
+  labs(
+    title = "Relative Strength by Instruction Family (EM)",
+    subtitle = "After removing overall model ability and family difficulty; blue = better than expected",
+    x = NULL, y = NULL
+  ) +
+  heat_theme
+
+print(p_heat_rel)
+
+
+# ----------------------------------------
+# 3.6 错误型态分群（Ward hierarchical clustering）
+# ----------------------------------------
+#
+# 用每个模型在 9 类指令上的相对强弱向量（EM）分群。分群使用全部 122 个模型，较能看出整体结构。
+
+rel_all <- relative_strength(rate_em, n_inst_fam)
+d_all   <- dist(rel_all)
+hc_all  <- hclust(d_all, method = "ward.D2")
+
+# 用平均 silhouette 选群数 k（cluster 套件为 R 内建的 recommended package）
+k_grid <- 2:8
+sil_width <- sapply(k_grid, function(k) {
+  mean(cluster::silhouette(cutree(hc_all, k), d_all)[, "sil_width"])
+})
+k_best <- k_grid[which.max(sil_width)]
+data.frame(k = k_grid, avg_silhouette = round(sil_width, 3))
+cat("选择的群数 k =", k_best, "\n")
+
+cl_all <- cutree(hc_all, k_best)
+
+
+par(mar = c(14, 4, 3, 1))
+plot(hc_all, hang = -1, cex = 0.5, xlab = "", sub = "",
+     main = "Hierarchical Clustering of Relative Error Profiles (EM, all 122 models)")
+rect.hclust(hc_all, k = k_best, border = seq_len(k_best) + 1)
+
+
+# 每一群的平均相对强弱
+cluster_profile <- aggregate(as.data.frame(rel_all),
+                             by = list(cluster = cl_all), FUN = mean)
+cluster_profile$n_models      <- as.vector(table(cl_all))
+cluster_profile$mean_accuracy <- as.vector(tapply(overall_acc, cl_all, mean))
+print(cluster_profile, digits = 2)
+
+# 每一群有哪些模型
+for (g in sort(unique(cl_all))) {
+  cat("\nCluster", g, "(", sum(cl_all == g), "models ):\n")
+  cat(strwrap(paste(names(cl_all)[cl_all == g], collapse = ", "), width = 100),
+      sep = "\n")
+}
+
+# 群 × 类别 的 heatmap
+prof_mat <- as.matrix(cluster_profile[, families])
+rownames(prof_mat) <- paste0(
+  "Cluster ", cluster_profile$cluster,
+  " (n=", cluster_profile$n_models,
+  ", acc=", sprintf("%.2f", cluster_profile$mean_accuracy), ")"
+)
+prof_df <- to_long(prof_mat)
+prof_df$family <- factor(prof_df$family, levels = family_order)
+lim_c <- max(abs(prof_df$value))
+
+p_cluster <- ggplot(prof_df, aes(x = family, y = model_name, fill = value)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%+.1f", value)), size = 3.2) +
+  scale_fill_gradient2(low = "#B2182B", mid = "white", high = "#2166AC",
+                       midpoint = 0, limits = c(-lim_c, lim_c),
+                       name = "Relative\n(logit)") +
+  labs(title = "Average Relative Strength by Cluster (EM)", x = NULL, y = NULL) +
+  heat_theme
+
+print(p_cluster)
+
+
+# 组合内模型的分群（相对强弱在组合内重新计算）
+hc_panel <- hclust(dist(rel_panel), method = "ward.D2")
+par(mar = c(12, 4, 3, 1))
+plot(hc_panel, hang = -1, cex = 0.8, xlab = "", sub = "",
+     main = "Clustering of Panel Models by Relative Error Profile (EM)")
+
+
+# 分群稳定性：用 EM Bootstrap 的前 B_clust 轮重新分群，统计两两模型被分在同一群的频率
+B_clust <- min(200, B_boot)
+co_mat <- matrix(0, nrow(Y), nrow(Y), dimnames = list(rownames(Y), rownames(Y)))
+
+for (b in seq_len(B_clust)) {
+  rel_b  <- relative_strength(boot_em[b, , ], boot_n_em[b, ])
+  cl_b   <- cutree(hclust(dist(rel_b), method = "ward.D2"), k_best)
+  co_mat <- co_mat + outer(cl_b, cl_b, "==")
+}
+co_mat <- co_mat / B_clust
+
+# 每一群内部的平均共同分群频率（越接近 1 越稳定）
+cluster_stability <- sapply(sort(unique(cl_all)), function(g) {
+  mem <- which(cl_all == g)
+  if (length(mem) < 2) return(NA_real_)
+  sub <- co_mat[mem, mem]
+  mean(sub[upper.tri(sub)])
+})
+
+data.frame(
+  cluster       = sort(unique(cl_all)),
+  n_models      = as.vector(table(cl_all)),
+  co_clustering = round(cluster_stability, 3)
+)
+
+
+# ----------------------------------------
+# 3.7 检验「顶尖模型是否全面领先」（EM）
+# ----------------------------------------
+#
+
+# ----------------------------------------
+# (a) 各类指令下的名次与 Kendall's W
+# ----------------------------------------
+#
+# W = 1 代表每一类指令的模型排名完全一致（全面领先）；越接近 0 代表各类排名越不一致。组合内模型多数接近满分，W 偏低有一部分来自抽样噪音。
+
+# 各类指令下的组合内名次（1 = 最好）
+rank_mat <- apply(-rate_em[panel_models, , drop = FALSE], 2, rank,
+                  ties.method = "average")
+rank_table <- data.frame(overall_rank = seq_along(panel_models),
+                         rank_mat[, family_order], check.names = FALSE)
+rank_table
+
+# Kendall's W（含 ties 校正）
+kendall_w <- function(rate_mat) {
+  R <- apply(-rate_mat, 2, rank, ties.method = "average")
+  n <- nrow(R)
+  m <- ncol(R)
+  S <- sum((rowSums(R) - m * (n + 1) / 2)^2)
+  ties <- sum(apply(R, 2, function(r) {
+    tt <- table(r)
+    sum(tt^3 - tt)
+  }))
+  12 * S / (m^2 * (n^3 - n) - m * ties)
+}
+
+kw_obs  <- kendall_w(rate_em[panel_models, , drop = FALSE])
+kw_boot <- sapply(seq_len(B_boot), function(b) kendall_w(boot_em[b, panel_models, ]))
+
+data.frame(
+  set      = c("Panel models", "All 122 models"),
+  W        = round(c(kw_obs, kendall_w(rate_em)), 3),
+  ci_lower = c(round(quantile(kw_boot, 0.025), 3), NA),
+  ci_upper = c(round(quantile(kw_boot, 0.975), 3), NA)
+)
+
+
+# ----------------------------------------
+# (b) 排名反转：逐类比较组合内每一对模型
+# ----------------------------------------
+#
+# 反转 = 整体名次较低的模型，在某一类指令上显著较强。共 105 对 × 9 类 = 945 个检验，用 BH（FDR）校正。
+
+# Bootstrap 双尾 p 值
+boot_p <- function(d) min(1, 2 * min(mean(d <= 0), mean(d >= 0)))
+
+# 组合内每一对模型、每一类的 paired 差异检验
+run_pair_tests <- function(rate_mat, boot_arr) {
+  pair_idx <- t(combn(length(panel_models), 2))   # 第 1 列 = 整体名次较高的模型
+  out <- vector("list", nrow(pair_idx) * length(families))
+  k <- 0
+  for (r in seq_len(nrow(pair_idx))) {
+    a <- panel_models[pair_idx[r, 1]]
+    b <- panel_models[pair_idx[r, 2]]
+    for (f in families) {
+      d <- boot_arr[, a, f] - boot_arr[, b, f]   # 同一轮内相减 = paired 差异
+      k <- k + 1
+      out[[k]] <- data.frame(
+        higher_overall = a,
+        lower_overall  = b,
+        family         = f,
+        diff           = rate_mat[a, f] - rate_mat[b, f],
+        ci_lower       = unname(quantile(d, 0.025)),
+        ci_upper       = unname(quantile(d, 0.975)),
+        p_boot         = boot_p(d),
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+  res <- do.call(rbind, out)
+  res$p_bh <- p.adjust(res$p_boot, method = "BH")
+  res
+}
+
+summarize_pair_tests <- function(pt) {
+  data.frame(
+    result = c("检验数",
+               "显著反转（未校正 p < 0.05）",
+               "显著反转（BH 校正后）",
+               "显著领先（BH 校正后）"),
+    count  = c(nrow(pt),
+               sum(pt$diff < 0 & pt$p_boot < 0.05),
+               sum(pt$diff < 0 & pt$p_bh < 0.05),
+               sum(pt$diff > 0 & pt$p_bh < 0.05))
+  )
+}
+
+pair_tests <- run_pair_tests(rate_em, boot_em)
+summarize_pair_tests(pair_tests)
+
+# 未校正 p < 0.05 的反转（探索用）
+rev_sig <- subset(pair_tests, diff < 0 & p_boot < 0.05)
+print(rev_sig[order(rev_sig$p_boot), ], digits = 3, row.names = FALSE)
+
+
+# ----------------------------------------
+# (c) 第 1 名是否每一类都领先
+# ----------------------------------------
+
+top1   <- panel_models[1]
+vs_top <- subset(pair_tests, higher_overall == top1)
+vs_top$sig <- ifelse(vs_top$p_bh < 0.05, "**",
+                     ifelse(vs_top$p_boot < 0.05, "*", ""))
+vs_top$lower_overall <- factor(vs_top$lower_overall, levels = rev(panel_models[-1]))
+vs_top$family <- factor(vs_top$family, levels = family_order,
+                        labels = family_labels[family_order])
+
+p_vs_top <- ggplot(vs_top, aes(x = family, y = lower_overall, fill = 100 * diff)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = paste0(sprintf("%.0f", 100 * diff), sig)), size = 3) +
+  scale_fill_gradient2(low = "#B2182B", mid = "white", high = "#2166AC",
+                       midpoint = 0, name = "Top-1 minus\nmodel (pp)") +
+  labs(
+    title = paste("Does", top1, "lead in every family? (EM)"),
+    subtitle = "Positive = top-1 better;  * p < 0.05 (unadjusted);  ** BH-adjusted p < 0.05",
+    x = NULL, y = NULL
+  ) +
+  heat_theme
+
+print(p_vs_top)
+
+
+# ----------------------------------------
+# 3.8 验证：与单一指令版、重叠版比较
+# ----------------------------------------
+#
+# - **单一指令版**：不需要独立假设，但只用 305 题。若与 EM 结论一致，代表 EM 的假设没有扭曲结果。
+# - **重叠版**：用全部题目但有失败传染，用来展示若不处理归因问题会差多少。
+
+# 每一类：三种版本的平均成功率，以及与 EM 的相关（跨 122 个模型）
+compare_versions <- data.frame(
+  family         = families,
+  single         = colMeans(rate_single),
+  overlap        = colMeans(rate_overlap),
+  em             = colMeans(rate_em),
+  cor_single_em  = sapply(families, function(f) cor(rate_single[, f], rate_em[, f])),
+  cor_overlap_em = sapply(families, function(f) cor(rate_overlap[, f], rate_em[, f])),
+  row.names = NULL
+)
+print(compare_versions, digits = 3, row.names = FALSE)
+
+# 相对强弱的一致性（全部模型 × 类别）
+rel_all_single  <- relative_strength(rate_single, n_single)
+rel_all_overlap <- relative_strength(rate_overlap, n_overlap)
+data.frame(
+  comparison  = c("single vs EM", "overlap vs EM"),
+  cor_relative_strength = round(c(cor(as.vector(rel_all_single), as.vector(rel_all)),
+                                  cor(as.vector(rel_all_overlap), as.vector(rel_all))), 3)
+)
+
+# CI 宽度（组合内模型平均，百分点）
+# 注意：单一指令版在 100% 的格子会出现宽度为 0 的退化 CI
+ci_lo_single <- apply(boot_single, c(2, 3), quantile, probs = 0.025)
+ci_hi_single <- apply(boot_single, c(2, 3), quantile, probs = 0.975)
+data.frame(
+  family         = families,
+  ci_width_single_pp = round(100 * colMeans((ci_hi_single - ci_lo_single)[panel_models, , drop = FALSE]), 2),
+  ci_width_em_pp     = round(100 * colMeans((em_ci_hi - em_ci_lo)[panel_models, , drop = FALSE]), 2),
+  row.names = NULL
+)
+
+
+# 分群一致性：用单一指令版 / 重叠版重做分群，与 EM 版比较（同样的 k）
+cl_single  <- cutree(hclust(dist(rel_all_single), method = "ward.D2"), k_best)
+cl_overlap <- cutree(hclust(dist(rel_all_overlap), method = "ward.D2"), k_best)
+
+cat("EM vs 单一指令版：\n")
+print(table(EM = cl_all, Single = cl_single))
+cat("\nEM vs 重叠版：\n")
+print(table(EM = cl_all, Overlap = cl_overlap))
+
+data.frame(
+  comparison = c("EM vs single", "EM vs overlap"),
+  ARI = round(c(adj_rand(cl_all, cl_single), adj_rand(cl_all, cl_overlap)), 3)
+)
+
+
+# 「是否全面领先」的结论：单一指令版重做一次排名反转检验
+pair_tests_single <- run_pair_tests(rate_single, boot_single)
+merge(
+  setNames(summarize_pair_tests(pair_tests), c("result", "EM")),
+  setNames(summarize_pair_tests(pair_tests_single), c("result", "Single")),
+  by = "result", sort = FALSE
+)
+
+
+# ----------------------------------------
+# 3.9 资料品质检查与敏感度分析
+# ----------------------------------------
+#
+# 找出「整体准确率 ≥ 0.75，但某一种指令 ≤ 20%」的情况。很多强模型同时在同一种指令上几乎全错，比较可能是评测流程的问题。
+
+# 单一指令 prompt，在 instruction_id 层级计算成功率
+meta_single <- subset(ifeval_meta, item_id %in% item_ids[is_single])
+iid_items   <- split(match(meta_single$item_id, item_ids), meta_single$instruction_id)
+rate_iid    <- sapply(iid_items, function(idx) rowMeans(Y[, idx, drop = FALSE]))  # 模型 × instruction_id
+n_iid       <- sapply(iid_items, length)
+
+strong <- overall_acc >= 0.75
+
+anomaly <- data.frame(
+  instruction_id       = colnames(rate_iid),
+  n_prompts            = n_iid,
+  n_strong_models      = sum(strong),
+  n_strong_models_le20 = colSums(rate_iid[strong, , drop = FALSE] <= 0.2),
+  row.names = NULL
+)
+anomaly <- anomaly[anomaly$n_prompts >= 5 & anomaly$n_strong_models_le20 > 0, ]
+anomaly <- anomaly[order(-anomaly$n_strong_models_le20), ]
+print(anomaly, row.names = FALSE)
+
+if (nrow(anomaly) > 0) {
+  worst   <- anomaly$instruction_id[1]
+  flagged <- rownames(rate_iid)[strong & rate_iid[, worst] <= 0.2]
+  cat("\n最可疑的指令：", worst, "\n")
+  print(data.frame(
+    model       = flagged,
+    overall_acc = round(overall_acc[flagged], 3),
+    rate        = round(rate_iid[flagged, worst], 2),
+    row.names   = NULL
+  ))
+  cat("\n示例 prompt：\n")
+  cat(strwrap(meta_single$prompt[meta_single$instruction_id == worst][1], width = 100),
+      sep = "\n")
+}
+
+
+# ----------------------------------------
+# 敏感度分析：排除可疑指令后重做 EM 与分群
+# ----------------------------------------
+#
+# 可疑指令所在 prompt 的整题结果仍受它影响，所以排除「含有该指令的整个 prompt」，再重跑 EM 与分群，看分群结构是否改变。
+
+sus_id    <- "change_case:english_capital"
+sus_items <- unique(ifeval_meta$item_id[ifeval_meta$instruction_id == sus_id])
+keep      <- setdiff(item_ids, sus_items)
+meta_keep <- subset(ifeval_meta, item_id %in% keep)
+cat("排除", length(sus_items), "个 prompt，剩下", length(keep), "个\n")
+
+em_keep  <- em_family_rates(Y[, keep], meta_keep, families)
+n_keep   <- setNames(as.vector(table(factor(meta_keep$instruction_family, levels = families))),
+                     families)
+rel_keep <- relative_strength(em_keep$p, n_keep)
+d_keep   <- dist(rel_keep)
+hc_keep  <- hclust(d_keep, method = "ward.D2")
+
+# 排除后的最佳群数
+sil_keep <- sapply(k_grid, function(k) {
+  mean(cluster::silhouette(cutree(hc_keep, k), d_keep)[, "sil_width"])
+})
+data.frame(k = k_grid, avg_silhouette = round(sil_keep, 3))
+
+# 用相同的 k 比较分群
+cl_keep <- cutree(hc_keep, k_best)
+print(table(Main = cl_all, Excluded = cl_keep))
+cat("ARI（主分析 vs 排除可疑指令）：", round(adj_rand(cl_all, cl_keep), 3), "\n")
+
+# 排除后每一群的平均相对强弱
+profile_keep <- aggregate(as.data.frame(rel_keep), by = list(cluster = cl_keep), FUN = mean)
+profile_keep$n_models <- as.vector(table(cl_keep))
+print(profile_keep, digits = 2)
+
+
+# ----------------------------------------
+# 附录 A：k-means 与 Ward 分群比较
+# ----------------------------------------
+#
+# Ward 与 k-means 的目标相同（群内平方和最小），差别在找解的方式：Ward 由下往上逐步合并、结果固定且有树状图；k-means 需先指定 k、结果与起始值有关（用多组起始值缓解）。这里用相同的 k 比较两者的分群结果。
+
+set.seed(2026)
+km <- kmeans(rel_all, centers = k_best, nstart = 50)
+
+# 群内平方和
+wss <- function(X, cl) sum(sapply(unique(cl), function(g) {
+  Xg <- X[cl == g, , drop = FALSE]
+  sum(sweep(Xg, 2, colMeans(Xg))^2)
+}))
+
+data.frame(
+  method = c("Ward", "k-means"),
+  within_SS = round(c(wss(rel_all, cl_all), km$tot.withinss), 1)
+)
+
+print(table(Ward = cl_all, KMeans = km$cluster))
+cat("ARI（Ward vs k-means）：", round(adj_rand(cl_all, km$cluster), 3), "\n")
+
+# 分到不同群的模型（每个 k-means 群对应到重叠最多的 Ward 群）
+map <- apply(table(km$cluster, cl_all), 1, which.max)   # 名称 = k-means 群，值 = Ward 群
+mapped <- map[as.character(km$cluster)]
+diff_models <- names(cl_all)[mapped != cl_all]
+data.frame(
+  model   = diff_models,
+  ward    = cl_all[diff_models],
+  kmeans  = km$cluster[diff_models],
+  row.names = NULL
+)
+
+
                     
