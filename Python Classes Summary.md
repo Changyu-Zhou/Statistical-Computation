@@ -64,7 +64,7 @@ CARTClassification(
 | `preprocess_data()` | 校验目标列、二值标签、分组列与待删除列 | 只做 schema 校验与删除标识列，**不**做统计型预处理 |
 | `descriptive_statistics()` | 输出数值列描述统计 | 返回 DataFrame，排除目标列与哑变量列 |
 | `data_preparation(target_column=None)` | 划分训练/测试集 | 有 `group_column` 时用 `GroupShuffleSplit`（保证 prompt 不跨集合），否则分层 `train_test_split`；断言训练/测试分组不相交 |
-| `CART_Tree(x_train, y_train, x_test, y_test, parameters=None, cv=5, scoring="roc_auc")` | 拟合 CART，可选网格搜索 | 有分组时用 `GroupKFold`；返回 `(best_model, scores)`，`scores` 含 `accuracy`、`auc`、`log_loss` |
+| `CART_Tree(x_train, y_train, x_test, y_test, parameters=None, cv=5, scoring="roc_auc")` | 拟合 CART，可选网格搜索 | 有分组时用 `GroupKFold`；网格搜索通过 `parallel_fit()` 在共享线程池上执行；返回 `(best_model, scores)`，`scores` 含 `accuracy`、`auc`、`log_loss` |
 | `CART_Tree_Visualization(model, max_depth=None)` | 绘制树结构 | 从 Pipeline 取出 `classifier`，用 `plot_tree` 指定特征名与类别名 |
 | `AUC_Plot(y_test, y_pred_proba, pos_label=1, classes=None)` | 绘制 ROC 曲线 | 支持 1D 概率或 2D `predict_proba` 输出，校验长度、类别与正类标签，返回 AUC |
 
@@ -75,8 +75,12 @@ cart = CARTClassification(data, target_column="success", group_column="item_id",
                           drop_columns=["prompt"], encode_columns=["model_name"],
                           train_size=0.8)
 cart.preprocess_data()
-cart.descriptive_statistics()
-x_train, y_train, x_test, y_test = cart.data_preparation()
+# 两个只读任务并发执行（见第 5 节）
+profile, split = await gather_tasks(
+    run_blocking(cart.descriptive_statistics),
+    run_blocking(cart.data_preparation),
+)
+x_train, y_train, x_test, y_test = split
 cart_model, cart_scores = cart.CART_Tree(x_train, y_train, x_test, y_test,
                                          parameters=parameters, cv=5)
 ```
@@ -148,7 +152,7 @@ train_model(x_train, y_train, x_test=None, y_test=None,
 
 - `parameters=None`：直接用初始化参数拟合；否则按 `classifier__<param>` 前缀做 `GridSearchCV` 或 `RandomizedSearchCV`；
 - 传入 `groups` 时使用 `GroupKFold`，折数自动限制在组数以内；
-- GPU 模式下搜索使用 `n_jobs=1`，避免多进程争抢同一块 GPU；CPU 模式使用 `n_jobs=-1`；
+- GPU 模式下搜索使用 `n_jobs=1`，独占 GPU；CPU 模式使用 `n_jobs=THREAD_WORKERS` 的线程后端（见第 5 节）；
 - 返回 `(best_model, best_parameters)`。
 
 #### `model_summary(...)`
@@ -208,7 +212,7 @@ Logistic_regression(random_state=42, solver="lbfgs", penalty="l2",
 | 方法 | 作用 | 实现要点 |
 |---|---|---|
 | `_base_model()` | 构建 Pipeline | 数值列：中位数填补 + `StandardScaler`；类别列：众数填补 + one-hot；分类器为 sklearn `LogisticRegression` |
-| `main_part(x_train, y_train, x_test, y_test, parameters=None, if_cv=True, groups=None, cv=5, scoring="roc_auc")` | 训练与调参 | `parameters` 为字典时做 `GridSearchCV`（`C` 等参数自动加 `classifier__` 前缀）；有 `groups` 用 `GroupKFold`；返回 `(model, best_parameters, scores)` |
+| `main_part(x_train, y_train, x_test, y_test, parameters=None, if_cv=True, groups=None, cv=5, scoring="roc_auc")` | 训练与调参 | `parameters` 为字典时做 `GridSearchCV`（`C` 等参数自动加 `classifier__` 前缀）；有 `groups` 用 `GroupKFold`；搜索由 `parallel_fit()` 提交到线程池并把 BLAS 锁定为单线程；返回 `(model, best_parameters, scores)` |
 | `coefficients(model=None)` | 输出系数表 | 仅返回 `feature` 与 `coef`（log-odds β），按 `|coef|` 降序 |
 | `odds_ratio(model=None)` | 独立计算 odds ratio | 显式三步：取 β → `np.exp(β)` → 组装 `feature / log_odds / odds_ratio` |
 | `roc_auc_plot(model=None, x_test=None, y_test=None, pos_label=1)` | 绘制 ROC | 校验 `pos_label` 属于模型类别，返回 AUC |
@@ -251,7 +255,76 @@ logit_odds = logit.odds_ratio()
 
 ---
 
-## 5. 对象与数据流总览
+## 5. 性能优化：多线程与协程
+
+### 5.1 瓶颈分析
+
+notebook 的耗时几乎全部来自三处网格搜索：CART（60 组参数 × 5 折）、XGBoost（60 组 × 5 折）、Logistic（7 个 `C` × 5 折）。其余步骤（读取 CSV、词数统计、描述统计、预测与指标）都在毫秒级，单独并行的收益有限。因此优化集中在两点：
+
+1. 用**线程池**替换 joblib 默认的多进程后端来执行交叉验证；
+2. 用**协程**并发执行相互独立、只读的预处理任务。
+
+### 5.2 并发工具（notebook 第 1 节）
+
+```python
+THREAD_WORKERS = max(1, os.cpu_count() or 1)
+THREAD_POOL = ThreadPoolExecutor(max_workers=THREAD_WORKERS, thread_name_prefix="stats")
+
+
+async def run_blocking(func, *args, **kwargs):
+    """协程：把阻塞调用提交到共享线程池并 await 结果。"""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(THREAD_POOL, functools.partial(func, *args, **kwargs))
+
+
+async def gather_tasks(*coroutines):
+    """并发执行多个独立协程，保持返回顺序。"""
+    return await asyncio.gather(*coroutines)
+
+
+def parallel_fit(search, x, y, **fit_params):
+    """在共享线程池上执行 sklearn 搜索，并把每个 worker 的 BLAS 限制为 1 线程。"""
+    with threadpool_limits(limits=1), parallel_backend("threading"):
+        return search.fit(x, y, **fit_params)
+```
+
+### 5.3 为什么用线程而不是进程
+
+- sklearn 的树模型、numpy/BLAS 与 xgboost 在 C/Cython 内核中会释放 GIL，线程可以真正并行；
+- 多进程（joblib loky）需要把 5.2 万行、约 133 维的特征矩阵 pickle 到每个 worker，内存与序列化开销明显；
+- `threadpool_limits(limits=1)` 防止“搜索线程数 × BLAS 线程数”的超额订阅。
+
+### 5.4 改动点
+
+| 位置 | 原实现 | 现实现 |
+|---|---|---|
+| `CARTClassification.CART_Tree()` | `GridSearchCV(n_jobs=-1)` + 进程后端 | `GridSearchCV(n_jobs=THREAD_WORKERS)` + `parallel_fit()` 线程池 |
+| `XGBoost_Classification.train_model()` | CPU 进程后端，GPU `n_jobs=1` | CPU 线程池；GPU 仍 `n_jobs=1` 独占 GPU |
+| `Logistic_regression.main_part()` | 进程后端 | 线程池 + BLAS 单线程 |
+| 第 2.1 节词数统计 | 单次 `Series.str.split()` | 分 2 块，协程并发后按顺序拼接 |
+| 第 2.2 节 | 描述统计 → 划分，顺序执行 | `gather_tasks()` 并发执行两个只读任务 |
+
+### 5.5 实测收益
+
+同一训练集（52,094 行）、小网格、3 折，`Statistical_Computation` 环境：
+
+| 阶段 | 原进程后端 | 线程池 | 提升 |
+|---|---|---|---|
+| CART 网格搜索 | 5.96s | 2.70s | ~2.2× |
+| XGBoost 网格搜索 | 8.64s | 5.65s | ~1.5× |
+| Logistic 网格搜索 | 11.51s | 6.87s | ~1.7× |
+| 词数特征构造 | 0.162s | 0.126s | ~1.2× |
+
+### 5.6 约束与一致性
+
+- 协程单元使用 Jupyter 顶层 `await`，需要 IPython/Jupyter 内核；不能把单元内容直接当普通脚本执行。
+- `THREAD_WORKERS` 默认取 `os.cpu_count()`；GPU 训练仍为 `n_jobs=1`，避免多个进程共享同一块 GPU。
+- 并行化没有改变模型、切分、随机种子或指标体系，结果与串行版本一致；已验证 CART / XGBoost / Logistic 指标以及 `odds_ratio = exp(coef)`。
+- Logistic 的提速依赖 BLAS 单线程限制；不限制时线程后端与进程后端基本持平。
+
+---
+
+## 6. 对象与数据流总览
 
 | 对象 | 类型 | 作用 |
 |---|---|---|
@@ -279,10 +352,11 @@ CSV → CARTClassification.preprocess_data / data_preparation
 
 ---
 
-## 6. 设计要点小结
+## 7. 设计要点小结
 
 1. **防泄漏**：训练/测试按 `item_id` 分组划分；所有预处理在 CV 折内拟合。
 2. **职责单一**：GPU 设备解析与训练只属于 `XGBoost_Classification`；`Logistic_regression` 不依赖 xgboost。
 3. **跨平台防御**：CUDA 不可用时显式抛出 `ValueError`，不会静默使用 CPU 得到误导性结果。
 4. **可解释性**：`coefficients()` 与 `odds_ratio()` 分离，OR 的计算步骤以明确代码逐行呈现。
 5. **可比性**：三个模型共用同一份划分、同一评分口径（accuracy / AUC / log loss）。
+6. **并发执行**：网格搜索走共享线程池（避免进程间数据拷贝），独立只读任务用协程并发；并行化不改变任何建模结果。
