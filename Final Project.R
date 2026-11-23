@@ -1156,4 +1156,217 @@ data.frame(
 )
 
 
-                    
+#################  
+
+library(brms)      # 需要 Stan 工具链（rstan 已可用即可）
+library(ggplot2)
+
+
+# ----------------------------------------
+# 4.1 整理数据：每行 = 一个模型在一道 prompt 上的结果
+# ----------------------------------------
+
+####
+ifeval_meta_total <- read.csv("C:/Users/Chenhao Ye/Desktop/ifeval_merged_analysis.csv")
+
+d4 <- subset(ifeval_meta_total, model_name %in% panel_models)
+fam_cols   <- paste0("family_", families)    # 模型中的类别变量；不放 constraint_count（与类别指示变量高度共线）
+d4$n_instr <- d4$constraint_count            # 只在 4.6 的 PPC 中用来分组，不进入模型
+
+stopifnot(all(fam_cols %in% names(d4)), all(d4$success %in% c(0, 1)))
+cat("观测数：", nrow(d4), "（", length(unique(d4$model_name)), "个模型 ×",
+    length(unique(d4$item_id)), "题）\n")
+
+# ----------------------------------------
+##4.2 拟合模型
+# ----------------------------------------
+#
+# (1 + 类别 || model_name)：每个模型有自己的截距与各类斜率；|| 表示各随机效应彼此不相关，
+#                           只有 15 个模型时，估计 10 × 10 的相关矩阵并不稳定。
+# (1 | item_id)          ：prompt 随机效应。
+# file = "stage4_fit_merged"：第一次运行会把结果存成 stage4_fit_merged.rds，之后直接读取，不必重算。
+
+fam_terms <- paste(fam_cols, collapse = " + ")
+form4 <- bf(as.formula(paste0(
+  "success ~ 1 + ", fam_terms,
+  " + (1 + ", fam_terms, " || model_name) + (1 | item_id)"
+)))
+
+prior4 <- c(
+  prior(normal(0, 2.5), class = "Intercept"),
+  prior(normal(0, 2.5), class = "b"),
+  prior(normal(0, 1),   class = "sd")      # 随机效应标准差：半正态先验
+)
+
+fit4 <- brm(
+  form4, data = d4, family = bernoulli(), prior = prior4,
+  chains = 4, iter = 2000, warmup = 1000, cores = 4, seed = 2026,
+  control = list(adapt_delta = 0.95),
+  file = "stage4_fit_merged"
+)
+
+
+# ----------------------------------------
+# 4.3 收敛诊断
+# ----------------------------------------
+#
+# 标准：所有参数 R-hat < 1.01；有效样本比例不要太低；没有 divergent transitions。
+
+rhat_all <- rhat(fit4)
+neff_all <- neff_ratio(fit4)
+n_div    <- sum(nuts_params(fit4)$Value[nuts_params(fit4)$Parameter == "divergent__"])
+
+cat("最大 R-hat：", round(max(rhat_all, na.rm = TRUE), 3), "\n")
+cat("最小有效样本比例：", round(min(neff_all, na.rm = TRUE), 3), "\n")
+cat("divergent transitions：", n_div, "\n")
+
+# MCMC 轨迹图与后验密度：4 条链应充分混合、彼此重叠，看不出趋势
+mcmc_vars <- c("b_family_change_case", "b_family_language",
+               "sd_model_name__family_change_case", "sd_item_id__Intercept")
+bayesplot::color_scheme_set("mix-blue-red")
+print(mcmc_plot(fit4, type = "trace", variable = mcmc_vars))
+print(mcmc_plot(fit4, type = "dens_overlay", variable = mcmc_vars))
+
+
+# ----------------------------------------
+# 4.4 类别效应 β_f：包含该类指令时，成功几率乘以多少（OR）
+# ----------------------------------------
+#
+# 与 Stage 3 的 Logistic 回归对照；这里多了 prompt 随机效应与模型 × 类别随机斜率，
+# 区间已考虑同一题在各模型间的相关。
+
+fe <- fixef(fit4)
+or_bayes <- data.frame(
+  family   = families,
+  OR       = exp(fe[fam_cols, "Estimate"]),
+  OR_lower = exp(fe[fam_cols, "Q2.5"]),
+  OR_upper = exp(fe[fam_cols, "Q97.5"]),
+  row.names = NULL
+)
+or_bayes <- or_bayes[order(or_bayes$OR), ]
+print(or_bayes, digits = 3, row.names = FALSE)
+
+p_or <- ggplot(or_bayes, aes(y = factor(family, levels = family))) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_segment(aes(x = OR_lower, xend = OR_upper, yend = factor(family, levels = family)),
+               color = "#2C7FB8", linewidth = 1.2) +
+  geom_point(aes(x = OR), color = "#D95F02", size = 2.8) +
+  scale_x_log10() +
+  labs(title = "Posterior Odds Ratios by Instruction Family (Bayesian, top 15 models)",
+       subtitle = "Point = posterior mean; bar = 95% credible interval",
+       x = "Odds ratio (log scale)", y = NULL) +
+  theme_minimal(base_size = 12)
+print(p_or)
+
+
+# ----------------------------------------
+# 4.5 模型专长：σ_f 与 γ_mf
+# ----------------------------------------
+#
+# σ_f：各模型在第 f 类上的差异有多大。接近 0 = 各模型在这类上没有特别的专长或弱点。
+# γ_mf：模型 m 在第 f 类上的偏差；95% 可信区间不含 0 的，才算有证据的专长 / 弱点。
+
+vc <- VarCorr(fit4)$model_name$sd
+sigma_tab <- data.frame(
+  term     = rownames(vc),
+  sd       = vc[, "Estimate"],
+  sd_lower = vc[, "Q2.5"],
+  sd_upper = vc[, "Q97.5"],
+  row.names = NULL
+)
+print(sigma_tab, digits = 3, row.names = FALSE)
+
+re <- ranef(fit4)$model_name      # 模型 × 统计量 × 随机效应
+gamma_tab <- do.call(rbind, lapply(fam_cols, function(fc) {
+  data.frame(
+    model  = dimnames(re)[[1]],
+    family = sub("^family_", "", fc),
+    gamma  = re[, "Estimate", fc],
+    lower  = re[, "Q2.5", fc],
+    upper  = re[, "Q97.5", fc],
+    row.names = NULL
+  )
+}))
+gamma_tab$credible <- gamma_tab$lower > 0 | gamma_tab$upper < 0
+
+cat("\n可信区间不含 0 的「模型 × 类别」偏差：", sum(gamma_tab$credible), "/", nrow(gamma_tab), "\n")
+print(subset(gamma_tab, credible), digits = 3, row.names = FALSE)
+
+# 与 Stage 2 的相对强弱（rel_panel）对照：方向是否一致
+gamma_mat <- tapply(gamma_tab$gamma, list(gamma_tab$model, gamma_tab$family), identity)
+gamma_mat <- gamma_mat[panel_models, families]
+cat("γ 与 Stage 2 相对强弱的相关：",
+    round(cor(as.vector(gamma_mat), as.vector(rel_panel[panel_models, families])), 3), "\n")
+
+# γ 的 heatmap：* = 95% 可信区间不含 0
+gamma_tab$model  <- factor(gamma_tab$model, levels = rev(panel_models))
+gamma_tab$family <- factor(gamma_tab$family, levels = family_order)
+lim_g <- max(abs(gamma_tab$gamma))
+
+p_gamma <- ggplot(gamma_tab, aes(x = family, y = model, fill = gamma)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = paste0(sprintf("%+.1f", gamma), ifelse(credible, "*", ""))), size = 3) +
+  scale_fill_gradient2(low = "#B2182B", mid = "white", high = "#2166AC",
+                       midpoint = 0, limits = c(-lim_g, lim_g), name = "γ (logit)") +
+  labs(title = "Model-specific Deviations by Family (Bayesian partial pooling)",
+       subtitle = "* = 95% credible interval excludes 0",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1), panel.grid = element_blank())
+print(p_gamma)
+
+
+# ----------------------------------------
+# 4.6 后验预测检验（PPC）
+# ----------------------------------------
+#
+# 从后验预测分布产生 500 份模拟资料，在每份资料上计算与实际资料相同的统计量，
+# 看实际值是否落在模拟分布之中。
+# 后验预测 p 值（ppp）= 模拟值 ≥ 实际值的比例；接近 0 或 1 表示模型无法重现这个特征。
+#
+# 注意：PPC 检查的是「模型能否重现资料的特征」，不是直接证明结论不是噪音；
+# 在模型拟合良好的前提下，才用 4.4、4.5 的后验区间评估不确定性。
+
+set.seed(2026)
+yrep <- posterior_predict(fit4, ndraws = 500)     # 500 × 观测数
+
+ppc_stats <- function(y) {
+  c(
+    setNames(as.vector(tapply(y, d4$model_name, mean)[panel_models]),
+             paste0("model: ", panel_models)),
+    setNames(sapply(fam_cols, function(fc) mean(y[d4[[fc]] == 1])),
+             paste0("family: ", families)),
+    setNames(as.vector(tapply(y, d4$n_instr, mean)),
+             paste0("n_instructions = ", sort(unique(d4$n_instr)))),
+    "prompts failed by all 15 models" = sum(tapply(y, d4$item_id, max) == 0)
+  )
+}
+
+T_obs <- ppc_stats(d4$success)
+T_rep <- t(apply(yrep, 1, ppc_stats))
+
+ppc_tab <- data.frame(
+  statistic = names(T_obs),
+  observed  = T_obs,
+  rep_mean  = colMeans(T_rep),
+  rep_lower = apply(T_rep, 2, quantile, 0.025),
+  rep_upper = apply(T_rep, 2, quantile, 0.975),
+  ppp       = colMeans(T_rep >= matrix(T_obs, nrow(T_rep), length(T_obs), byrow = TRUE)),
+  row.names = NULL
+)
+print(ppc_tab, digits = 3, row.names = FALSE)
+
+# PPC 图：类别通过率与指令数通过率（模型通过率由截距直接拟合，较不具检验意义，图中省略）
+ppc_plot <- subset(ppc_tab, grepl("^family|^n_instructions", statistic))
+ppc_plot$statistic <- factor(ppc_plot$statistic, levels = rev(ppc_plot$statistic))
+
+p_ppc <- ggplot(ppc_plot, aes(y = statistic)) +
+  geom_segment(aes(x = rep_lower, xend = rep_upper, yend = statistic),
+               color = "grey60", linewidth = 2) +
+  geom_point(aes(x = rep_mean), color = "grey30", size = 2) +
+  geom_point(aes(x = observed), color = "#D95F02", size = 3, shape = 18) +
+  labs(title = "Posterior Predictive Checks (500 replicated datasets)",
+       subtitle = "Grey bar = 95% of replicated values; orange diamond = observed",
+       x = "Pass rate", y = NULL) +
+  theme_minimal(base_size = 12)
+print(p_ppc)
