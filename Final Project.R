@@ -1167,7 +1167,7 @@ library(ggplot2)
 # ----------------------------------------
 
 ####
-ifeval_meta_total <- read.csv("C:/Users/Chenhao Ye/Desktop/ifeval_merged_analysis.csv")
+ifeval_meta_total <- read.csv("ifeval_merged_analysis.csv")
 
 d4 <- subset(ifeval_meta_total, model_name %in% panel_models)
 fam_cols   <- paste0("family_", families)    # 模型中的类别变量；不放 constraint_count（与类别指示变量高度共线）
