@@ -1156,39 +1156,70 @@ data.frame(
 )
 
 
-#################  
+#################################################################################################
+# Stage 4: Bayesian hierarchical logistic model, odds ratios, and comparison with Stage 3
+#
+# 可单独执行（不需要先跑 Stage 1–3）；若已跑过 Stage 1–2，会沿用 panel_models，并在 4.6 与 rel_panel 对照。
+# 需要的套件：brms（需要 Stan 工具链：rstan 或 cmdstanr）、ggplot2、bayesplot
+#
+# 模型（与 Final Project (Stage 4 OR corrected).R 相同）：
+#   success ~ 1 + family_* + prompt_words_z
+#             + (1 + family_* || model_name) + (1 | item_id)
+#   前 15 名模型 × 534 题；constraint_count 不进入模型（与 family_* 高度共线，与 Stage 3 notebook 一致）
+#################################################################################################
 
-library(brms)      # 需要 Stan 工具链（rstan 已可用即可）
+library(brms)
 library(ggplot2)
+library(bayesplot)
+
+# ----------------------------------------
+# 4.0 资料与设定
+# ----------------------------------------
+
+ifeval_meta       <- read.csv("Data/openeval_item_instruction_metadata_long.csv")
+ifeval_binary     <- read.csv("Data/openeval_ifeval_only_binary_matrix.csv")
+ifeval_meta_total <- read.csv("ifeval_merged_analysis.csv")
+
+families <- sort(unique(ifeval_meta$instruction_family))
+fam_cols <- paste0("family_", families)
+
+# panel_models：观察准确率前 15 名（与 Stage 1 的 stability_sorted[1:15] 相同）
+if (!exists("panel_models")) {
+  acc <- rowMeans(as.matrix(ifeval_binary[, -1]))
+  panel_models <- as.character(ifeval_binary$model_name[order(acc, decreasing = TRUE)][1:15])
+}
+print(panel_models)
 
 
 # ----------------------------------------
 # 4.1 整理数据：每行 = 一个模型在一道 prompt 上的结果
 # ----------------------------------------
 
-####
-ifeval_meta_total <- read.csv("ifeval_merged_analysis.csv")
-
 d4 <- subset(ifeval_meta_total, model_name %in% panel_models)
-fam_cols   <- paste0("family_", families)    # 模型中的类别变量；不放 constraint_count（与类别指示变量高度共线）
 d4$n_instr <- d4$constraint_count            # 只在 4.6 的 PPC 中用来分组，不进入模型
+
+# prompt_words：与 Stage 3 notebook 相同（prompt.str.split().str.len()，以空白分隔的词数）
+# 标准化与 StandardScaler 相同：减均值、除以总体标准差（分母 n）
+d4$prompt_words   <- lengths(regmatches(d4$prompt, gregexpr("[^[:space:]]+", d4$prompt)))
+pw_mean           <- mean(d4$prompt_words)
+pw_sd             <- sqrt(mean((d4$prompt_words - pw_mean)^2))
+d4$prompt_words_z <- (d4$prompt_words - pw_mean) / pw_sd
 
 stopifnot(all(fam_cols %in% names(d4)), all(d4$success %in% c(0, 1)))
 cat("观测数：", nrow(d4), "（", length(unique(d4$model_name)), "个模型 ×",
     length(unique(d4$item_id)), "题）\n")
 
+
 # ----------------------------------------
-##4.2 拟合模型
+# 4.2 拟合模型
 # ----------------------------------------
-#
-# (1 + 类别 || model_name)：每个模型有自己的截距与各类斜率；|| 表示各随机效应彼此不相关，
-#                           只有 15 个模型时，估计 10 × 10 的相关矩阵并不稳定。
-# (1 | item_id)          ：prompt 随机效应。
-# file = "stage4_fit_merged"：第一次运行会把结果存成 stage4_fit_merged.rds，之后直接读取，不必重算。
+# (1 + 类别 || model_name)：每个模型有自己的截距与各类斜率，随机效应彼此不相关（15 个模型估不稳相关矩阵）
+# (1 | item_id)          ：prompt 随机效应
+# file_refit = "on_change"：公式或数据改变时自动重新拟合，否则直接读取 .rds
 
 fam_terms <- paste(fam_cols, collapse = " + ")
 form4 <- bf(as.formula(paste0(
-  "success ~ 1 + ", fam_terms,
+  "success ~ 1 + ", fam_terms, " + prompt_words_z",
   " + (1 + ", fam_terms, " || model_name) + (1 | item_id)"
 )))
 
@@ -1202,105 +1233,177 @@ fit4 <- brm(
   form4, data = d4, family = bernoulli(), prior = prior4,
   chains = 4, iter = 2000, warmup = 1000, cores = 4, seed = 2026,
   control = list(adapt_delta = 0.95),
-  file = "stage4_fit_merged"
+  file = "stage4_fit_merged_pw", file_refit = "on_change"
+  # , backend = "cmdstanr"               # 若 rstan 在 Windows 上有问题，可改用 cmdstanr
 )
 
 
 # ----------------------------------------
 # 4.3 收敛诊断
 # ----------------------------------------
-#
-# 标准：所有参数 R-hat < 1.01；有效样本比例不要太低；没有 divergent transitions。
+# 标准：所有参数 R-hat < 1.01；有效样本比例不要太低；没有 divergent transitions
 
 rhat_all <- rhat(fit4)
 neff_all <- neff_ratio(fit4)
-n_div    <- sum(nuts_params(fit4)$Value[nuts_params(fit4)$Parameter == "divergent__"])
+np4      <- nuts_params(fit4)
+n_div    <- sum(np4$Value[np4$Parameter == "divergent__"])
 
 cat("最大 R-hat：", round(max(rhat_all, na.rm = TRUE), 3), "\n")
 cat("最小有效样本比例：", round(min(neff_all, na.rm = TRUE), 3), "\n")
 cat("divergent transitions：", n_div, "\n")
 
-# MCMC 轨迹图与后验密度：4 条链应充分混合、彼此重叠，看不出趋势
-mcmc_vars <- c("b_family_change_case", "b_family_language",
+mcmc_vars <- c("b_family_change_case", "b_family_language", "b_prompt_words_z",
                "sd_model_name__family_change_case", "sd_item_id__Intercept")
-bayesplot::color_scheme_set("mix-blue-red")
-print(mcmc_plot(fit4, type = "trace", variable = mcmc_vars))
+color_scheme_set("mix-blue-red")
+print(mcmc_plot(fit4, type = "trace",        variable = mcmc_vars))
 print(mcmc_plot(fit4, type = "dens_overlay", variable = mcmc_vars))
 
 
 # ----------------------------------------
-# 4.4 类别效应 β_f：包含该类指令时，成功几率乘以多少（OR）
+# 4.4 Odds ratio：后验摘要
 # ----------------------------------------
-#
-# 与 Stage 3 的 Logistic 回归对照；这里多了 prompt 随机效应与模型 × 类别随机斜率，
-# 区间已考虑同一题在各模型间的相关。
+# - family_*：含有该类指令 vs 不含时，成功几率的倍数（其他类别与模型固定）
+# - prompt_words_z：prompt 词数每增加 1 个标准差，成功几率的倍数
+# - 对每个 MCMC 抽样计算 exp(β)，取后验中位数与 2.5% / 97.5% 分位数
+#   （不用 exp(后验均值 β)，因为 exp(E[β]) ≠ E[exp(β)]）
+# - 本模型含 prompt 随机效应 u_j，β 是「给定 prompt」的条件 OR；
+#   Stage 3 没有 u_j，其 OR 是对 prompt 平均后的边际 OR。为了可比，换算近似边际 OR：
+#   β_marg ≈ β / sqrt(1 + c² σ_u²)，c = 16√3 / (15π)（Zeger, Liang & Albert, 1988）
 
-fe <- fixef(fit4)
-or_bayes <- data.frame(
-  family   = families,
-  OR       = exp(fe[fam_cols, "Estimate"]),
-  OR_lower = exp(fe[fam_cols, "Q2.5"]),
-  OR_upper = exp(fe[fam_cols, "Q97.5"]),
+or_terms   <- c(fam_cols, "prompt_words_z")
+or_labels  <- c(families, "prompt_words (per SD)")
+beta_draws <- as_draws_matrix(fit4, variable = paste0("b_", or_terms))
+beta_draws <- unclass(beta_draws)[, paste0("b_", or_terms), drop = FALSE]
+sigma_u    <- as.vector(unclass(as_draws_matrix(fit4, variable = "sd_item_id__Intercept")))
+
+c2        <- (16 * sqrt(3) / (15 * pi))^2                    # ≈ 0.346
+shrink    <- 1 / sqrt(1 + c2 * sigma_u^2)                    # 每个抽样各自换算
+beta_marg <- sweep(beta_draws, 1, shrink, "*")
+
+summ_or <- function(b) {
+  or <- exp(b)
+  data.frame(
+    OR    = apply(or, 2, median),
+    lower = apply(or, 2, quantile, 0.025),
+    upper = apply(or, 2, quantile, 0.975),
+    row.names = NULL
+  )
+}
+or_cond <- summ_or(beta_draws)
+or_marg <- summ_or(beta_marg)
+
+cat("prompt 随机效应 σ_u 后验中位数：", round(median(sigma_u), 3),
+    "；条件 → 边际的缩放因子中位数：", round(median(shrink), 3), "\n")
+
+
+# ----------------------------------------
+# 4.5 与 Stage 3 对照
+# ----------------------------------------
+# (a) Stage 3 notebook 结果：Logistic Regression, CART And XGBoost.ipynb §4.4（122 个模型、训练集、C = 1000）
+# (b) 同一个 Stage 3 设定（模型固定效应 + family_* + prompt_words_z，无 prompt 随机效应）
+#     只用前 15 名模型重新拟合，用来区分「方法差异」与「模型组合差异」。
+#     sklearn 的 C = 1000 几乎没有惩罚，这里用一般 glm 近似。
+
+or_stage3_122 <- c(
+  change_case = 0.0861, language = 0.1687, combination = 0.3545,
+  length_constraints = 0.3764, keywords = 0.5319, startend = 0.5839,
+  punctuation = 0.6406, detectable_format = 0.7880, detectable_content = 0.9484,
+  "prompt_words (per SD)" = 0.9619
+)
+stopifnot(all(or_labels %in% names(or_stage3_122)))
+
+glm3 <- glm(as.formula(paste0("success ~ ", fam_terms, " + prompt_words_z + model_name")),
+            data = d4, family = binomial())
+or_stage3_top15 <- exp(coef(glm3)[or_terms])
+names(or_stage3_top15) <- or_labels
+
+or_tab <- data.frame(
+  term            = or_labels,
+  OR_conditional  = or_cond$OR,
+  cond_lower      = or_cond$lower,
+  cond_upper      = or_cond$upper,
+  OR_marginal     = or_marg$OR,
+  marg_lower      = or_marg$lower,
+  marg_upper      = or_marg$upper,
+  P_OR_below_1    = colMeans(beta_draws < 0),
+  stage3_122      = unname(or_stage3_122[or_labels]),
+  stage3_top15    = unname(or_stage3_top15[or_labels]),
   row.names = NULL
 )
-or_bayes <- or_bayes[order(or_bayes$OR), ]
-print(or_bayes, digits = 3, row.names = FALSE)
+or_tab$stage3_122_in_CrI   <- with(or_tab, stage3_122   >= marg_lower & stage3_122   <= marg_upper)
+or_tab$stage3_top15_in_CrI <- with(or_tab, stage3_top15 >= marg_lower & stage3_top15 <= marg_upper)
+or_tab <- or_tab[order(or_tab$OR_conditional), ]
+print(or_tab, digits = 3, row.names = FALSE)
 
-p_or <- ggplot(or_bayes, aes(y = factor(family, levels = family))) +
-  geom_vline(xintercept = 1, linetype = "dashed") +
-  geom_segment(aes(x = OR_lower, xend = OR_upper, yend = factor(family, levels = family)),
-               color = "#2C7FB8", linewidth = 1.2) +
-  geom_point(aes(x = OR), color = "#D95F02", size = 2.8) +
-  scale_x_log10() +
-  labs(title = "Posterior Odds Ratios by Instruction Family (Bayesian, top 15 models)",
-       subtitle = "Point = posterior mean; bar = 95% credible interval",
+cat("\nStage 3（122 模型）落在边际 95% CrI 内：", sum(or_tab$stage3_122_in_CrI), "/", nrow(or_tab), "\n")
+cat("Stage 3 设定（前 15 名重拟合）落在边际 95% CrI 内：", sum(or_tab$stage3_top15_in_CrI), "/", nrow(or_tab), "\n")
+write.csv(or_tab, "stage4_vs_stage3_OR.csv", row.names = FALSE)
+
+# 图：四种估计放在一起（纵向位置手动错开，各 ggplot2 版本都适用）
+lvl  <- or_tab$term
+vers <- c("Stage 4 Bayesian, conditional on prompt (top 15)",
+          "Stage 4 Bayesian, approx. marginal (top 15)",
+          "Stage 3 logistic, 122 models (notebook)",
+          "Stage 3 spec refit on top 15 models")
+or_long <- rbind(
+  data.frame(term = lvl, version = vers[1], OR = or_tab$OR_conditional,
+             lower = or_tab$cond_lower, upper = or_tab$cond_upper),
+  data.frame(term = lvl, version = vers[2], OR = or_tab$OR_marginal,
+             lower = or_tab$marg_lower, upper = or_tab$marg_upper),
+  data.frame(term = lvl, version = vers[3], OR = or_tab$stage3_122,   lower = NA, upper = NA),
+  data.frame(term = lvl, version = vers[4], OR = or_tab$stage3_top15, lower = NA, upper = NA)
+)
+or_long$version <- factor(or_long$version, levels = vers)
+or_long$y <- match(or_long$term, rev(lvl)) + c(0.24, 0.08, -0.08, -0.24)[as.integer(or_long$version)]
+
+p_or <- ggplot(or_long, aes(x = OR, y = y, color = version, shape = version)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_segment(aes(x = lower, xend = upper, yend = y), linewidth = 1, na.rm = TRUE) +
+  geom_point(size = 2.6, stroke = 1.2) +
+  scale_x_log10(breaks = c(0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10)) +
+  scale_y_continuous(breaks = seq_along(lvl), labels = rev(lvl)) +
+  scale_color_manual(values = c("#2C7FB8", "#41AB5D", "#D95F02", "black"), name = NULL) +
+  scale_shape_manual(values = c(16, 16, 18, 4), name = NULL) +
+  labs(title = "Stage 4 posterior ORs vs Stage 3 logistic ORs",
+       subtitle = "Point = posterior median; bar = 95% credible interval; family = present vs absent, prompt_words = per 1 SD",
        x = "Odds ratio (log scale)", y = NULL) +
-  theme_minimal(base_size = 12)
+  guides(color = guide_legend(ncol = 2), shape = guide_legend(ncol = 2)) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
 print(p_or)
 
 
 # ----------------------------------------
-# 4.5 模型专长：σ_f 与 γ_mf
+# 4.6 模型专长：σ_f 与 γ_mf
 # ----------------------------------------
-#
-# σ_f：各模型在第 f 类上的差异有多大。接近 0 = 各模型在这类上没有特别的专长或弱点。
-# γ_mf：模型 m 在第 f 类上的偏差；95% 可信区间不含 0 的，才算有证据的专长 / 弱点。
+# σ_f：各模型在第 f 类上的差异有多大；γ_mf：模型 m 在第 f 类上的偏差（95% CrI 不含 0 才算有证据）
 
 vc <- VarCorr(fit4)$model_name$sd
-sigma_tab <- data.frame(
-  term     = rownames(vc),
-  sd       = vc[, "Estimate"],
-  sd_lower = vc[, "Q2.5"],
-  sd_upper = vc[, "Q97.5"],
-  row.names = NULL
-)
+sigma_tab <- data.frame(term = rownames(vc), sd = vc[, "Estimate"],
+                        sd_lower = vc[, "Q2.5"], sd_upper = vc[, "Q97.5"], row.names = NULL)
 print(sigma_tab, digits = 3, row.names = FALSE)
 
-re <- ranef(fit4)$model_name      # 模型 × 统计量 × 随机效应
+re <- ranef(fit4)$model_name
 gamma_tab <- do.call(rbind, lapply(fam_cols, function(fc) {
-  data.frame(
-    model  = dimnames(re)[[1]],
-    family = sub("^family_", "", fc),
-    gamma  = re[, "Estimate", fc],
-    lower  = re[, "Q2.5", fc],
-    upper  = re[, "Q97.5", fc],
-    row.names = NULL
-  )
+  data.frame(model = dimnames(re)[[1]], family = sub("^family_", "", fc),
+             gamma = re[, "Estimate", fc], lower = re[, "Q2.5", fc], upper = re[, "Q97.5", fc],
+             row.names = NULL)
 }))
 gamma_tab$credible <- gamma_tab$lower > 0 | gamma_tab$upper < 0
-
 cat("\n可信区间不含 0 的「模型 × 类别」偏差：", sum(gamma_tab$credible), "/", nrow(gamma_tab), "\n")
 print(subset(gamma_tab, credible), digits = 3, row.names = FALSE)
 
-# 与 Stage 2 的相对强弱（rel_panel）对照：方向是否一致
-gamma_mat <- tapply(gamma_tab$gamma, list(gamma_tab$model, gamma_tab$family), identity)
-gamma_mat <- gamma_mat[panel_models, families]
-cat("γ 与 Stage 2 相对强弱的相关：",
-    round(cor(as.vector(gamma_mat), as.vector(rel_panel[panel_models, families])), 3), "\n")
+# 若已执行 Stage 2，与相对强弱 rel_panel 对照
+if (exists("rel_panel")) {
+  gamma_mat <- tapply(gamma_tab$gamma, list(gamma_tab$model, gamma_tab$family), identity)
+  gamma_mat <- gamma_mat[panel_models, families]
+  cat("γ 与 Stage 2 相对强弱的相关：",
+      round(cor(as.vector(gamma_mat), as.vector(rel_panel[panel_models, families])), 3), "\n")
+}
 
-# γ 的 heatmap：* = 95% 可信区间不含 0
+fam_lv <- if (exists("family_order")) family_order else families
 gamma_tab$model  <- factor(gamma_tab$model, levels = rev(panel_models))
-gamma_tab$family <- factor(gamma_tab$family, levels = family_order)
+gamma_tab$family <- factor(gamma_tab$family, levels = fam_lv)
 lim_g <- max(abs(gamma_tab$gamma))
 
 p_gamma <- ggplot(gamma_tab, aes(x = family, y = model, fill = gamma)) +
@@ -1309,26 +1412,19 @@ p_gamma <- ggplot(gamma_tab, aes(x = family, y = model, fill = gamma)) +
   scale_fill_gradient2(low = "#B2182B", mid = "white", high = "#2166AC",
                        midpoint = 0, limits = c(-lim_g, lim_g), name = "γ (logit)") +
   labs(title = "Model-specific Deviations by Family (Bayesian partial pooling)",
-       subtitle = "* = 95% credible interval excludes 0",
-       x = NULL, y = NULL) +
+       subtitle = "* = 95% credible interval excludes 0", x = NULL, y = NULL) +
   theme_minimal(base_size = 11) +
   theme(axis.text.x = element_text(angle = 35, hjust = 1), panel.grid = element_blank())
 print(p_gamma)
 
 
 # ----------------------------------------
-# 4.6 后验预测检验（PPC）
+# 4.7 后验预测检验（PPC）
 # ----------------------------------------
-#
-# 从后验预测分布产生 500 份模拟资料，在每份资料上计算与实际资料相同的统计量，
-# 看实际值是否落在模拟分布之中。
-# 后验预测 p 值（ppp）= 模拟值 ≥ 实际值的比例；接近 0 或 1 表示模型无法重现这个特征。
-#
-# 注意：PPC 检查的是「模型能否重现资料的特征」，不是直接证明结论不是噪音；
-# 在模型拟合良好的前提下，才用 4.4、4.5 的后验区间评估不确定性。
+# 500 份模拟资料；ppp = 模拟值 ≥ 实际值的比例，接近 0 或 1 表示模型无法重现该特征
 
 set.seed(2026)
-yrep <- posterior_predict(fit4, ndraws = 500)     # 500 × 观测数
+yrep <- posterior_predict(fit4, ndraws = 500)
 
 ppc_stats <- function(y) {
   c(
@@ -1356,13 +1452,11 @@ ppc_tab <- data.frame(
 )
 print(ppc_tab, digits = 3, row.names = FALSE)
 
-# PPC 图：类别通过率与指令数通过率（模型通过率由截距直接拟合，较不具检验意义，图中省略）
 ppc_plot <- subset(ppc_tab, grepl("^family|^n_instructions", statistic))
 ppc_plot$statistic <- factor(ppc_plot$statistic, levels = rev(ppc_plot$statistic))
 
 p_ppc <- ggplot(ppc_plot, aes(y = statistic)) +
-  geom_segment(aes(x = rep_lower, xend = rep_upper, yend = statistic),
-               color = "grey60", linewidth = 2) +
+  geom_segment(aes(x = rep_lower, xend = rep_upper, yend = statistic), color = "grey60", linewidth = 2) +
   geom_point(aes(x = rep_mean), color = "grey30", size = 2) +
   geom_point(aes(x = observed), color = "#D95F02", size = 3, shape = 18) +
   labs(title = "Posterior Predictive Checks (500 replicated datasets)",
