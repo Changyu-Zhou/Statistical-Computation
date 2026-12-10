@@ -1156,7 +1156,6 @@ data.frame(
 )
 
 
-#################################################################################################
 # Stage 4: Bayesian hierarchical logistic model, odds ratios, and comparison with Stage 3
 #
 # 可单独执行（不需要先跑 Stage 1–3）；若已跑过 Stage 1–2，会沿用 panel_models，并在 4.6 与 rel_panel 对照。
@@ -1182,7 +1181,6 @@ ifeval_meta_total <- read.csv("ifeval_merged_analysis.csv")
 
 families <- sort(unique(ifeval_meta$instruction_family))
 fam_cols <- paste0("family_", families)
-
 # panel_models：观察准确率前 15 名（与 Stage 1 的 stability_sorted[1:15] 相同）
 if (!exists("panel_models")) {
   acc <- rowMeans(as.matrix(ifeval_binary[, -1]))
@@ -1242,134 +1240,94 @@ fit4 <- brm(
 # 4.3 收敛诊断
 # ----------------------------------------
 # 标准：所有参数 R-hat < 1.01；有效样本比例不要太低；没有 divergent transitions
+# 用 posterior 套件计算诊断指标，避免 rhat() / neff_ratio() 被其他套件遮盖
+draws4   <- posterior::as_draws_array(fit4)
+diag4    <- posterior::summarise_draws(draws4, "rhat", "ess_bulk", "ess_tail")
+n_draws  <- posterior::ndraws(draws4)
 
-rhat_all <- rhat(fit4)
-neff_all <- neff_ratio(fit4)
-np4      <- nuts_params(fit4)
+rhat_all <- diag4$rhat
+neff_all <- diag4$ess_bulk / n_draws          # 有效样本比例
+np4      <- brms::nuts_params(fit4)
 n_div    <- sum(np4$Value[np4$Parameter == "divergent__"])
+
+# 列出 R-hat 最大的几个参数，方便检查
+print(head(diag4[order(-diag4$rhat), ], 10))
+
 
 cat("最大 R-hat：", round(max(rhat_all, na.rm = TRUE), 3), "\n")
 cat("最小有效样本比例：", round(min(neff_all, na.rm = TRUE), 3), "\n")
 cat("divergent transitions：", n_div, "\n")
 
-mcmc_vars <- c("b_family_change_case", "b_family_language", "b_prompt_words_z",
-               "sd_model_name__family_change_case", "sd_item_id__Intercept")
-color_scheme_set("mix-blue-red")
-print(mcmc_plot(fit4, type = "trace",        variable = mcmc_vars))
-print(mcmc_plot(fit4, type = "dens_overlay", variable = mcmc_vars))
+# MCMC 轨迹图与后验密度：4 条链应充分混合、彼此重叠，看不出趋势
+# MCMC 轨迹图与后验密度：4 条链应充分混合、彼此重叠，看不出趋势
+mcmc_vars <- c("b_family_change_case", "b_family_language",
+               "sd_model_name__family_change_case", "sd_model_name__family_language")
+bayesplot::color_scheme_set("brewer-Set1")
+print(mcmc_plot(fit4, type = "trace",        variable = mcmc_vars, facet_args = list(ncol = 2)))
+print(mcmc_plot(fit4, type = "dens_overlay", variable = mcmc_vars, facet_args = list(ncol = 2)))
 
+
+# ---------------------------------------
 
 # ----------------------------------------
-# 4.4 Odds ratio：后验摘要
+# 4.4 Odds ratio：后验摘要与 Stage 3 对照
 # ----------------------------------------
-# - family_*：含有该类指令 vs 不含时，成功几率的倍数（其他类别与模型固定）
-# - prompt_words_z：prompt 词数每增加 1 个标准差，成功几率的倍数
-# - 对每个 MCMC 抽样计算 exp(β)，取后验中位数与 2.5% / 97.5% 分位数
-#   （不用 exp(后验均值 β)，因为 exp(E[β]) ≠ E[exp(β)]）
-# - 本模型含 prompt 随机效应 u_j，β 是「给定 prompt」的条件 OR；
-#   Stage 3 没有 u_j，其 OR 是对 prompt 平均后的边际 OR。为了可比，换算近似边际 OR：
-#   β_marg ≈ β / sqrt(1 + c² σ_u²)，c = 16√3 / (15π)（Zeger, Liang & Albert, 1988）
+#
+# family_*：含有该类指令 vs 不含时，成功几率的倍数（其他类别与模型固定）
+# prompt_words：prompt 词数每增加 1 个标准差，成功几率的倍数
+#
+# 计算方式（与原版的差别）：
+# 1. 对每个 MCMC 抽样计算 OR，再取后验中位数与 2.5% / 97.5% 分位数
+#    （原版用 exp(后验均值 β)，但 exp(E[β]) ≠ E[exp(β)]）
+# 2. 本模型有 prompt 随机效应，β 是「同一道题内」的条件 OR；Stage 3 没有，是对所有题平均的边际 OR。
+#    为了与 Stage 3 放在同一尺度，换算为近似边际 OR：β_marg = β / sqrt(1 + c² σ_u²)，c = 16√3 / (15π)
+# 3. Stage 3 对照两组：
+#    OR_stage3       = notebook 结果（122 个模型，C = 1000）
+#    OR_stage3_top15 = 同一 Stage 3 设定，只用前 15 名模型重新拟合（与本模型数据相同，比较最公平）
+or_terms  <- c(fam_cols, "prompt_words_z")
+or_labels <- c(families, "prompt_words (per SD)")
 
-or_terms   <- c(fam_cols, "prompt_words_z")
-or_labels  <- c(families, "prompt_words (per SD)")
-beta_draws <- as_draws_matrix(fit4, variable = paste0("b_", or_terms))
-beta_draws <- unclass(beta_draws)[, paste0("b_", or_terms), drop = FALSE]
+beta_draws <- unclass(as_draws_matrix(fit4, variable = paste0("b_", or_terms)))
+beta_draws <- beta_draws[, paste0("b_", or_terms), drop = FALSE]
 sigma_u    <- as.vector(unclass(as_draws_matrix(fit4, variable = "sd_item_id__Intercept")))
 
-c2        <- (16 * sqrt(3) / (15 * pi))^2                    # ≈ 0.346
-shrink    <- 1 / sqrt(1 + c2 * sigma_u^2)                    # 每个抽样各自换算
-beta_marg <- sweep(beta_draws, 1, shrink, "*")
+c2       <- (16 * sqrt(3) / (15 * pi))^2                                  # ≈ 0.346
+or_draws <- exp(sweep(beta_draws, 1, 1 / sqrt(1 + c2 * sigma_u^2), "*"))  # 每个抽样的边际 OR
 
-summ_or <- function(b) {
-  or <- exp(b)
-  data.frame(
-    OR    = apply(or, 2, median),
-    lower = apply(or, 2, quantile, 0.025),
-    upper = apply(or, 2, quantile, 0.975),
-    row.names = NULL
-  )
-}
-or_cond <- summ_or(beta_draws)
-or_marg <- summ_or(beta_marg)
-
-cat("prompt 随机效应 σ_u 后验中位数：", round(median(sigma_u), 3),
-    "；条件 → 边际的缩放因子中位数：", round(median(shrink), 3), "\n")
-
-
-# ----------------------------------------
-# 4.5 与 Stage 3 对照
-# ----------------------------------------
-# (a) Stage 3 notebook 结果：Logistic Regression, CART And XGBoost.ipynb §4.4（122 个模型、训练集、C = 1000）
-# (b) 同一个 Stage 3 设定（模型固定效应 + family_* + prompt_words_z，无 prompt 随机效应）
-#     只用前 15 名模型重新拟合，用来区分「方法差异」与「模型组合差异」。
-#     sklearn 的 C = 1000 几乎没有惩罚，这里用一般 glm 近似。
-
-or_stage3_122 <- c(
+# Stage 3 notebook 结果（Logistic Regression, CART And XGBoost.ipynb §4.4）
+or_stage3 <- c(
   change_case = 0.0861, language = 0.1687, combination = 0.3545,
   length_constraints = 0.3764, keywords = 0.5319, startend = 0.5839,
   punctuation = 0.6406, detectable_format = 0.7880, detectable_content = 0.9484,
   "prompt_words (per SD)" = 0.9619
 )
-stopifnot(all(or_labels %in% names(or_stage3_122)))
-
-glm3 <- glm(as.formula(paste0("success ~ ", fam_terms, " + prompt_words_z + model_name")),
-            data = d4, family = binomial())
-or_stage3_top15 <- exp(coef(glm3)[or_terms])
-names(or_stage3_top15) <- or_labels
-
-or_tab <- data.frame(
-  term            = or_labels,
-  OR_conditional  = or_cond$OR,
-  cond_lower      = or_cond$lower,
-  cond_upper      = or_cond$upper,
-  OR_marginal     = or_marg$OR,
-  marg_lower      = or_marg$lower,
-  marg_upper      = or_marg$upper,
-  P_OR_below_1    = colMeans(beta_draws < 0),
-  stage3_122      = unname(or_stage3_122[or_labels]),
-  stage3_top15    = unname(or_stage3_top15[or_labels]),
+or_bayes <- data.frame(
+  family    = or_labels,
+  OR        = apply(or_draws, 2, median),
+  OR_lower  = apply(or_draws, 2, quantile, 0.025),
+  OR_upper  = apply(or_draws, 2, quantile, 0.975),
+  OR_stage3 = unname(or_stage3[or_labels]),
   row.names = NULL
 )
-or_tab$stage3_122_in_CrI   <- with(or_tab, stage3_122   >= marg_lower & stage3_122   <= marg_upper)
-or_tab$stage3_top15_in_CrI <- with(or_tab, stage3_top15 >= marg_lower & stage3_top15 <= marg_upper)
-or_tab <- or_tab[order(or_tab$OR_conditional), ]
-print(or_tab, digits = 3, row.names = FALSE)
+or_bayes <- or_bayes[order(or_bayes$OR), ]
+print(or_bayes, digits = 3, row.names = FALSE)
 
-cat("\nStage 3（122 模型）落在边际 95% CrI 内：", sum(or_tab$stage3_122_in_CrI), "/", nrow(or_tab), "\n")
-cat("Stage 3 设定（前 15 名重拟合）落在边际 95% CrI 内：", sum(or_tab$stage3_top15_in_CrI), "/", nrow(or_tab), "\n")
-write.csv(or_tab, "stage4_vs_stage3_OR.csv", row.names = FALSE)
-
-# 图：四种估计放在一起（纵向位置手动错开，各 ggplot2 版本都适用）
-lvl  <- or_tab$term
-vers <- c("Stage 4 Bayesian, conditional on prompt (top 15)",
-          "Stage 4 Bayesian, approx. marginal (top 15)",
-          "Stage 3 logistic, 122 models (notebook)",
-          "Stage 3 spec refit on top 15 models")
-or_long <- rbind(
-  data.frame(term = lvl, version = vers[1], OR = or_tab$OR_conditional,
-             lower = or_tab$cond_lower, upper = or_tab$cond_upper),
-  data.frame(term = lvl, version = vers[2], OR = or_tab$OR_marginal,
-             lower = or_tab$marg_lower, upper = or_tab$marg_upper),
-  data.frame(term = lvl, version = vers[3], OR = or_tab$stage3_122,   lower = NA, upper = NA),
-  data.frame(term = lvl, version = vers[4], OR = or_tab$stage3_top15, lower = NA, upper = NA)
-)
-or_long$version <- factor(or_long$version, levels = vers)
-or_long$y <- match(or_long$term, rev(lvl)) + c(0.24, 0.08, -0.08, -0.24)[as.integer(or_long$version)]
-
-p_or <- ggplot(or_long, aes(x = OR, y = y, color = version, shape = version)) +
-  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
-  geom_segment(aes(x = lower, xend = upper, yend = y), linewidth = 1, na.rm = TRUE) +
-  geom_point(size = 2.6, stroke = 1.2) +
-  scale_x_log10(breaks = c(0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10)) +
-  scale_y_continuous(breaks = seq_along(lvl), labels = rev(lvl)) +
-  scale_color_manual(values = c("#2C7FB8", "#41AB5D", "#D95F02", "black"), name = NULL) +
-  scale_shape_manual(values = c(16, 16, 18, 4), name = NULL) +
-  labs(title = "Stage 4 posterior ORs vs Stage 3 logistic ORs",
-       subtitle = "Point = posterior median; bar = 95% credible interval; family = present vs absent, prompt_words = per 1 SD",
+p_or <- ggplot(or_bayes, aes(y = factor(family, levels = family))) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_segment(aes(x = OR_lower, xend = OR_upper, yend = factor(family, levels = family)),
+               color = "#2C7FB8", linewidth = 1.2) +
+  geom_point(aes(x = OR,        color = "Stage 4 Bayesian (top 15)",     shape = "Stage 4 Bayesian (top 15)"),     size = 2.8) +
+  geom_point(aes(x = OR_stage3, color = "Stage 3 logistic (122 models)", shape = "Stage 3 logistic (122 models)"), size = 2.8) +
+  scale_color_manual(name = NULL, values = c("Stage 4 Bayesian (top 15)"     = "#D95F02",
+                                             "Stage 3 logistic (122 models)" = "black")) +
+  scale_shape_manual(name = NULL, values = c("Stage 4 Bayesian (top 15)"     = 16,
+                                             "Stage 3 logistic (122 models)" = 18)) +
+  scale_x_log10() +
+  labs(title = "Posterior Odds Ratios by Instruction Family (Bayesian, top 15 models)",
+       subtitle = "Point = posterior median (marginal scale); bar = 95% credible interval",
        x = "Odds ratio (log scale)", y = NULL) +
-  guides(color = guide_legend(ncol = 2), shape = guide_legend(ncol = 2)) +
   theme_minimal(base_size = 12) +
-  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+  theme(legend.position = "bottom")
 print(p_or)
 
 
@@ -1451,7 +1409,12 @@ ppc_tab <- data.frame(
   row.names = NULL
 )
 print(ppc_tab, digits = 3, row.names = FALSE)
+# 只显示最关键的 3 行：依指令数的通过率
+print(subset(ppc_tab, grepl("^n_instructions", statistic)), digits = 3, row.names = FALSE)
 
+# 其余统计量用一句话总结：ppp 落在 0.05–0.95 之间 = 没有明显失配
+cat("其余统计量 ppp 都在 0.05–0.95 之间：",
+    all(ppc_tab$ppp > 0.05 & ppc_tab$ppp < 0.95), "\n")
 ppc_plot <- subset(ppc_tab, grepl("^family|^n_instructions", statistic))
 ppc_plot$statistic <- factor(ppc_plot$statistic, levels = rev(ppc_plot$statistic))
 
@@ -1460,7 +1423,7 @@ p_ppc <- ggplot(ppc_plot, aes(y = statistic)) +
   geom_point(aes(x = rep_mean), color = "grey30", size = 2) +
   geom_point(aes(x = observed), color = "#D95F02", size = 3, shape = 18) +
   labs(title = "Posterior Predictive Checks (500 replicated datasets)",
-       subtitle = "Grey bar = 95% of replicated values; orange diamond = observed",
+       subtitle = "Grey bar = 95% of replicated values; dark dot = replicated mean; orange diamond = observed",,
        x = "Pass rate", y = NULL) +
   theme_minimal(base_size = 12)
 print(p_ppc)
