@@ -1,0 +1,11 @@
+feature,odds_ratio
+family_change_case,0.0861079732130816
+family_language,0.1687026635922452
+family_combination,0.35449231702431117
+family_length_constraints,0.37642355924566173
+family_keywords,0.5318947529449982
+family_startend,0.5839181491707972
+family_punctuation,0.6406259489553544
+family_detectable_format,0.7880212253938182
+family_detectable_content,0.9484434480337186
+prompt_words,0.9619397783738604

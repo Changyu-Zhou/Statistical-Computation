@@ -32,27 +32,17 @@ The analysis uses a curated panel of open-weight and proprietary LLMs evaluated 
 
 ## 3. Methodology
 
-**Stage 1: Paired clustered bootstrap (overall reliability).**
+**Part 1 — Overall reliability from a paired prompt bootstrap.**
 Models answer the same prompts, so outcomes are correlated within a prompt. We resample prompt IDs with replacement, keep all model outcomes for each sampled prompt, and build 95% bootstrap confidence intervals for overall pass rates and pairwise accuracy differences.
 
-**Stage 2: Subgroup heterogeneity and error-profile clustering (strengths and weaknesses).**
-We stratify prompt success by instruction category, accounting for prompts that carry several requirements. Cross-task heatmaps and hierarchical clustering of model error profiles test whether top-ranked models lead on every dimension or have specialized strengths.
+**Part 2 — Which prompt features predict success?**
+The notebook compares logistic regression, CART and XGBoost on the same held-out prompts. The logistic model includes model identity, standardized prompt length and nine instruction-family indicators. It omits constraint count because it is strongly correlated with the family indicators. For each family, the fitted odds ratio (OR) compares the odds of strict prompt success when that family is present versus absent, holding the other predictors fixed. The notebook writes the unrounded ORs to `part2_odds_ratios.csv`.
 
-**Stage 3: Multivariable logistic regression and classification (prompt difficulty).**
+**Part 3 — How do individual models perform on the families identified in Part 2?**
+The R script reads the OR table and selects the families with the smallest and largest ORs. It uses all 534 prompts and the original expectation-maximization (EM) algorithm to estimate instruction-level success for each model and family, assuming conditional independence of instructions within a prompt. For each of the 15 models with the highest overall accuracy, it takes the difference in EM success between the selected families, using the same resampled prompts on both sides to obtain a 95% bootstrap interval. These are descriptive intervals conditional on the selected families. The heatmaps display all nine families in Part 2 OR order. Ward clustering uses the full nine-family profiles for all 122 models.
 
-```
-logit(P(Y_ij = 1)) = α_i + X_j'β + γ · ConstraintCount_j + Interactions
-```
-
-Odds ratios quantify the marginal penalty of each instruction type and of multi-constraint complexity. Predictive performance is benchmarked against CART and XGBoost baselines.
-
-**Stage 4: MCMC simulation and posterior predictive validation (robustness check).**
-A Bayesian hierarchical logistic model with model effects `α_i` and prompt random effects `u_j ~ N(0, σ_u²)`:
-
-1. Set weakly informative priors on all parameters.
-2. Run 4 MCMC chains (e.g. 4,000 iterations each, 2,000 burn-in), keep S = 8,000 posterior draws, and check trace mixing and R-hat < 1.05.
-3. For each draw, simulate a replicated 0/1 matrix `Y^rep` with the same shape as the observed data.
-4. Posterior predictive checks: the probability that the top model stays first; whether 95% posterior predictive intervals for each instruction category cover the observed heatmap values; and posterior predictive p-values for the difficulty odds ratios (values near 0.5 support the model).
+**Part 4 — Bayesian validation.**
+A hierarchical logistic model for the top 15 LLMs estimates model-specific family effects and prompt random intercepts. The script compares posterior odds ratios with the Part 2 estimates and checks how well replicated outcomes reproduce observed success rates by model, instruction family and number of instructions.
 
 ## 4. Expected outputs and evaluation
 
@@ -77,29 +67,33 @@ A Bayesian hierarchical logistic model with model effects `α_i` and prompt rand
 
 | Path | Contents |
 |---|---|
-| `Final Project.R` | R analysis: data loading, overall success rates, top-15 models, bootstrap stability of success rates (Stage 1). |
-| `Logistic Regression, CART And XGBoost.ipynb` | Python notebook for Stage 3: logistic regression, CART and XGBoost with prompt-grouped train/test split and grouped cross-validation. |
+| `Final Project.R` | Part 1 overall reliability, Part 3 EM and clustering, and Part 4 Bayesian validation. |
+| `Logistic Regression, CART And XGBoost.ipynb` | Part 2 prediction, evaluation on held-out prompts and export of fitted logistic odds ratios. |
+| `part2_odds_ratios.csv` | Part 2 output used by the R script. Rerunning the notebook refreshes the nine family ORs and the prompt-length OR. |
 | `Project Proposal Version 1.docx` | First proposal draft. |
 | `Project_Proposal_Revised_v2.docx` | Revised proposal (basis of this README; includes a Chinese version and MCMC implementation notes). |
 
-### Current Stage 3 results (held-out prompts)
+### Part 2 results on held-out prompts
 
-All models use the same split: 80% of prompts for training (427 prompts) and 20% held out (13,054 rows). Preprocessing and tuning are done inside prompt-grouped CV folds.
+All three models trained on 427 prompts. The test set contains the remaining 107 prompts (13,054 model–prompt observations). Preprocessing and tuning use prompt-grouped training folds.
 
 | Model | Accuracy | AUC | Log loss |
 |---|---|---|---|
-| Logistic regression | 0.800 | 0.855 | 0.449 |
+| Logistic regression | 0.799 | 0.847 | 0.459 |
 | CART | 0.710 | 0.718 | 0.581 |
 | XGBoost | 0.802 | 0.860 | 0.441 |
 
+### From Part 2 to Part 3
+
+XGBoost leads the held-out prediction comparison. The logistic fit identifies `change_case` as the family with the smallest adjusted OR (0.0861) and `detectable_content` as the largest (0.9484). Part 3 estimates lower instruction-level success for `change_case` in all 15 top-ranked models. The mean of their model-specific differences is −14.14 percentage points (`change_case` minus `detectable_content`).
+
 ## 7. How to run
 
-**R script:** open `Final Project.R` from the repository root (packages: `ggplot2`, `boot`).
+From the repository root, use R with `ggplot2`, `boot` and `cluster`, and a Python 3.10 notebook kernel with `numpy`, `pandas`, `matplotlib`, `seaborn`, `scikit-learn` (1.2 or later), and `xgboost`.
 
-**Python notebook:** uses the conda environment `Statistical_Computation` (Python 3.10). Required packages:
+1. **Overall reliability.** Run `Rscript "Final Project.R" 1`.
+2. **Prompt difficulty.** Open `Logistic Regression, CART And XGBoost.ipynb` and run all cells from the top. Section 4.4 writes `part2_odds_ratios.csv` beside the notebook.
+3. **Subgroup follow-up.** Run `Rscript "Final Project.R" 3`. The script prints the selected families and the EM success-rate contrasts with paired bootstrap intervals.
+4. **Bayesian validation.** Run `Rscript "Final Project.R" 4` with `brms`, `bayesplot`, `posterior` and a working Stan toolchain.
 
-```
-pip install numpy pandas matplotlib seaborn scikit-learn xgboost notebook
-```
-
-Open the notebook from the repository root (it reads `ifeval_merged_analysis.csv`) and run all cells. The XGBoost grid search and the optional GPU logistic model take a few minutes.
+Each numbered R command saves its plots in the repository root as `part1_plots.pdf`, `part3_plots.pdf` or `part4_plots.pdf`, respectively.
