@@ -1,13 +1,43 @@
 ## Final Project of Joe Feldman
 
-## Part 1. Data Load
+# Run from the repository root. Part 2 is the Python notebook.
+# Rscript "Final Project.R" 1  |  Rscript "Final Project.R" 3  |  Rscript "Final Project.R" 4
+# With no argument, run all R parts using an existing Part 2 export.
+requested_part <- if (sys.nframe() == 0L) commandArgs(trailingOnly = TRUE) else character()
+if (length(requested_part) > 1L || any(!requested_part %in% c("1", "3", "4"))) {
+  stop('Usage: Rscript "Final Project.R" [1|3|4]. Run Part 2 in the Python notebook.')
+}
+run_parts <- if (length(requested_part)) requested_part else c("1", "3", "4")
+if (length(requested_part)) {
+  # Each standalone part keeps its own figures when the next part runs.
+  options(device = function(...) grDevices::pdf(paste0("part", requested_part, "_plots.pdf"), ...))
+}
+
+read_part2_odds <- function(families) {
+  path <- "part2_odds_ratios.csv"
+  if (!file.exists(path)) {
+    stop("Run Part 2 of the project from the repository root to create ", path, ".")
+  }
+  odds <- read.csv(path, stringsAsFactors = FALSE)
+  expected <- c(paste0("family_", families), "prompt_words")
+  if (!all(c("feature", "odds_ratio") %in% names(odds)) ||
+      anyNA(odds$feature) || anyDuplicated(odds$feature) ||
+      !setequal(odds$feature, expected) || !is.numeric(odds$odds_ratio) ||
+      any(!is.finite(odds$odds_ratio) | odds$odds_ratio <= 0)) {
+    stop("Invalid ", path, ": expected one finite, positive odds_ratio for each family feature and prompt_words.")
+  }
+  setNames(odds$odds_ratio, odds$feature)
+}
+
+## Part 1. Overall success rates and paired prompt bootstrap
+if ("1" %in% run_parts) {
 
 library(ggplot2)
 library(boot)
 ifeval_meta <- read.csv("Data/openeval_item_instruction_metadata_long.csv")
 ifeval_binary <- read.csv("Data/openeval_ifeval_only_binary_matrix.csv")
 
-## Part 2. Question1-overall successful rate
+## Question 1. Overall success rates
 
 ## Count the overall successful rate
 
@@ -25,7 +55,7 @@ check_rate <- function(data){
 
 ## check overall successful rate
 
-check_rate(ifeval_binary$overall_succ_pct)
+print(check_rate(ifeval_binary$overall_succ_pct))
 
 ## sort data and select first 15 models
 
@@ -260,6 +290,22 @@ p3 <- ggplot(
 print(p3)
 
 #### Plot 4：相邻名次差异（粗线 = 95% 区间，细线 = Bonferroni 区间）
+ranked_models <- as.character(stability_first_15$model_name)
+model_a <- head(ranked_models, -1)
+model_b <- tail(ranked_models, -1)
+a_idx <- match(model_a, bootstrap_model_names)
+b_idx <- match(model_b, bootstrap_model_names)
+# 同一轮中相减，保留在同一批 prompt 上比较模型的配对关系。
+adjacent_boot_pp <- 100 * (boot_result$t[, a_idx] - boot_result$t[, b_idx])
+tail_prob <- 0.05 / (2 * length(model_a))
+adjacent_ci <- apply(adjacent_boot_pp, 2, quantile,
+                     probs = c(0.025, 0.975, tail_prob, 1 - tail_prob))
+adjacent <- data.frame(
+  model_a = model_a, model_b = model_b,
+  diff_pp = 100 * (boot_result$t0[a_idx] - boot_result$t0[b_idx]),
+  ci_lower = adjacent_ci[1, ], ci_upper = adjacent_ci[2, ],
+  bonf_lower = adjacent_ci[3, ], bonf_upper = adjacent_ci[4, ]
+)
 adjacent$pair <- factor(paste(adjacent$model_a, "vs", adjacent$model_b),
                         levels = rev(paste(adjacent$model_a, "vs", adjacent$model_b)))
 
@@ -274,16 +320,19 @@ p4 <- ggplot(adjacent, aes(y = pair)) +
   plot_theme
 
 print(p4)
+} # Part 1
 
 
 
-#################################################################################################Stage 2
+# Part 2. Run Logistic Regression, CART And XGBoost.ipynb from the repository root.
+# Its final section exports the training-fit family odds ratios used below.
 
-# Stage 2: Subgroup Heterogeneity and Error-Profile Clustering
-# 可单独执行；若先执行 Stage 1（有 boot_result），会自动沿用 Stage 1 的 Bootstrap 重抽样
+# Part 3. Subgroup Heterogeneity and Error-Profile Clustering
+if ("3" %in% run_parts) {
+# 先执行 Part 2 获取 family OR；若同一 R 会话已跑 Part 1，则沿用其 Bootstrap 重抽样。
 
 # ============================================================
-# Setup（让 Stage 2 可以单独执行）
+# Setup（从 Part 2 继续）
 # ============================================================
 
 library(ggplot2)
@@ -291,7 +340,7 @@ library(boot)
 ifeval_meta   <- read.csv("Data/openeval_item_instruction_metadata_long.csv")
 ifeval_binary <- read.csv("Data/openeval_ifeval_only_binary_matrix.csv")
 
-# Stage 2 用到 Stage 1 的 stability_sorted（依观察准确率排序的模型名单）
+# 依 Part 1 的观察准确率排序，在单独运行 Part 3 时也使用同一模型名单。
 stability_sorted <- data.frame(
   model_name   = as.character(ifeval_binary$model_name),
   accuracy_pct = 100 * rowMeans(ifeval_binary[, 2:535])
@@ -300,7 +349,7 @@ stability_sorted <- stability_sorted[order(stability_sorted$accuracy_pct, decrea
 
 
 # ============================================================
-# Part 3. Stage 2：分组异质性与错误型态分群
+# Part 3. 分组异质性与错误型态分群
 # ============================================================
 #
 # 研究问题：顶尖模型是否在每一类指令上都领先，还是各有擅长与不擅长的类别？
@@ -310,7 +359,7 @@ stability_sorted <- stability_sorted[order(stability_sorted$accuracy_pct, decrea
 # 1. **问题（3.1）**：结果只记录整题是否全部通过。多指令 prompt 失败时，不知道是哪一条指令没过；若直接算进每一类，一类的失败会「传染」给同题的其他类。
 # 2. **验证假设（3.2）**：检验同一题的各条指令是否近似独立。
 # 3. **方法（3.3–3.4）**：在独立假设下，用 EM 把多指令题的失败按概率分摊给各条指令，用全部 534 题估计「模型 × 类别」的指令层级成功率；不确定性用 paired clustered bootstrap。
-# 4. **分析（3.5–3.7）**：以 EM 估计值做 heatmap、错误型态分群、「是否全面领先」的检定。
+# 4. **分析（3.4–3.7）**：由 Part 2 的最低和最高 family OR 选择比较对象，用配对 Bootstrap 比较其 EM 成功率，再按 Part 2 的 OR 排列全类别 EM heatmap，并做错误型态分群、「是否全面领先」的检定。
 # 5. **验证（3.8–3.9）**：与单一指令版（不需假设）、重叠版（有失败传染）比较；并检查资料异常值对结论的影响。
 # 6. **附录 A**：以 k-means 检查分群结果是否受演算法影响。
 #
@@ -319,7 +368,7 @@ stability_sorted <- stability_sorted[order(stability_sorted$accuracy_pct, decrea
 # 3.0 数据准备、抽样设定与工具函数
 # ----------------------------------------
 
-# Stage 2 使用的模型组合：默认与 Stage 1 相同（观察准确率前 15 名）
+# Part 3 使用的模型组合：默认与 Part 1 相同（观察准确率前 15 名）
 # 若团队改用其他组合，只要修改这一行
 panel_models <- as.character(stability_sorted$model_name[1:15])
 
@@ -335,6 +384,14 @@ names(n_instr) <- item_ids
 is_single <- n_instr == 1
 
 families <- sort(unique(ifeval_meta$instruction_family))
+part2_odds <- read_part2_odds(families)
+family_odds <- data.frame(
+  family = families, odds_ratio = unname(part2_odds[paste0("family_", families)])
+)
+family_odds <- family_odds[order(family_odds$odds_ratio, family_odds$family), ]
+# 同 OR 时用类别名排序。即使并列，两端也各选一个不同的类别。
+low_or_family  <- family_odds$family[1]
+high_or_family <- tail(family_odds$family, 1)
 
 # prompt × 类别 的归属矩阵（TRUE/FALSE；同一 prompt 有两条同类指令只算一次）
 item_family <- unique(ifeval_meta[, c("item_id", "instruction_family")])
@@ -366,7 +423,7 @@ n_table <- data.frame(
   n_overlap      = as.vector(n_overlap),
   n_instructions = as.vector(n_inst_fam)
 )
-n_table[order(-n_table$n_instructions), ]
+print(n_table[order(-n_table$n_instructions), ])
 
 
 # 「模型 × 类别」成功率；w = 每个 prompt 的权重（Bootstrap 中被抽到的次数）
@@ -421,17 +478,17 @@ heat_theme <- theme_minimal(base_size = 11) +
 
 # Bootstrap 抽样设定：以 prompt 为单位重抽，所有模型、所有类别共用同一组（paired）
 # W 的每一行 = 一次 Bootstrap 中每个 prompt 被抽到的次数
-# 若已执行 Stage 1，直接沿用 Stage 1 的重抽样，两个阶段使用同一组 Bootstrap 样本
+# 若已执行 Part 1，直接沿用 Part 1 的重抽样，两个阶段使用同一组 Bootstrap 样本
 B_boot <- 1000
 
 if (exists("boot_result")) {
   W <- boot::boot.array(boot_result)
   W <- W[seq_len(min(B_boot, nrow(W))), , drop = FALSE]
-  cat("沿用 Stage 1 的 Bootstrap 重抽样\n")
+  cat("沿用 Part 1 的 Bootstrap 重抽样\n")
 } else {
   set.seed(2026)
   W <- t(rmultinom(B_boot, size = ncol(Y), prob = rep(1 / ncol(Y), ncol(Y))))
-  cat("Stage 1 未执行，另行重抽样（seed = 2026）\n")
+  cat("Part 1 未执行，另行重抽样（seed = 2026）\n")
 }
 B_boot <- nrow(W)
 stopifnot(ncol(W) == ncol(Y))
@@ -477,13 +534,13 @@ if (ex %in% rownames(Y)) {
   kw      <- which(Z[, "keywords"])
   kw_cc   <- kw[Z[kw, "change_case"]]
   kw_nocc <- kw[!Z[kw, "change_case"]]
-  data.frame(
+  print(data.frame(
     subset       = c("只有 keywords（单一指令）", "keywords，无 change_case",
                      "keywords + change_case", "全部含 keywords（重叠版）"),
     n_prompts    = c(length(items_single$keywords), length(kw_nocc), length(kw_cc), length(kw)),
     success_rate = round(c(mean(Y[ex, items_single$keywords]), mean(Y[ex, kw_nocc]),
                            mean(Y[ex, kw_cc]), mean(Y[ex, kw])), 3)
-  )
+  ))
 }
 
 
@@ -535,12 +592,12 @@ gap_boot <- t(sapply(seq_len(B_boot), function(b) {
   })
 }))
 
-data.frame(
+print(data.frame(
   n_instructions = 2:3,
   gap_pp   = round(independence$gap_pp[independence$tier == "all"], 2),
   ci_lower = round(100 * apply(gap_boot, 2, quantile, 0.025), 2),
   ci_upper = round(100 * apply(gap_boot, 2, quantile, 0.975), 2)
-)
+))
 
 
 # ----------------------------------------
@@ -627,29 +684,29 @@ cat("EM 步数：", em_fit$n_eval, "  是否收敛：", em_fit$converged, "\n")
 
 # 配适检查：EM 预测的整题通过率 vs 实际通过率（依指令数）
 pred_prompt <- exp(log(rate_em) %*% t(C_count))   # 模型 × 题
-data.frame(
+print(data.frame(
   n_instructions = 1:3,
   n_prompts = sapply(1:3, function(kk) sum(n_instr == kk)),
   observed  = sapply(1:3, function(kk) mean(Y[, n_instr == kk])),
   predicted = sapply(1:3, function(kk) mean(pred_prompt[, n_instr == kk]))
-)
+))
 
 # 例子：deepseek-v3 的 keywords
 if (ex %in% rownames(Y)) {
-  round(c(single  = rate_single[ex, "keywords"],
+  print(round(c(single  = rate_single[ex, "keywords"],
           overlap = rate_overlap[ex, "keywords"],
-          em      = rate_em[ex, "keywords"]), 3)
+          em      = rate_em[ex, "keywords"]), 3))
 }
 
 # 组合内模型的 EM 成功率
-round(rate_em[panel_models, ], 2)
+print(round(rate_em[panel_models, ], 2))
 
 
 # ----------------------------------------
 # 3.4 Bootstrap：EM 估计值的 95% CI
 # ----------------------------------------
 #
-# 每一轮用 3.0 的同一组权重 W 重跑一次 EM（以原始估计值为起始值）。共 B_boot 轮，需要数分钟；chunk 设定了 `cache = TRUE`，之后重新 knit 不必重算。
+# 每一轮用 3.0 的同一组权重 W 重跑一次 EM（以原始估计值为起始值）。共 B_boot 轮。
 
 t_start <- Sys.time()
 
@@ -685,14 +742,41 @@ cell_em_panel <- cell_em_panel[order(cell_em_panel$family, -cell_em_panel$rate),
 print(cell_em_panel, digits = 3, row.names = FALSE)
 
 
+# Part 2 的 family OR 衡量整题成功的调整后几率。以 OR 最低与最高的两类为对照，
+# 用全部 prompt 的 EM 估计逐条指令的成功率。每轮内先相减，再取区间，保留配对关系。
+# 这是对同一数据的描述性后续分析；95% 区间以所选的两类及模型面板为固定条件。
+cat("\nPart 2 training-fit odds ratios for strict prompt success:\n")
+print(family_odds[c(1L, nrow(family_odds)), ], row.names = FALSE)
+gap_boot_pp <- 100 * (boot_em[, panel_models, low_or_family] -
+                       boot_em[, panel_models, high_or_family])
+gap_ci_pp <- apply(gap_boot_pp, 2, quantile, probs = c(0.025, 0.975))
+family_contrast <- data.frame(
+  model_name = panel_models,
+  low_or_family = low_or_family,
+  low_success_pct = 100 * rate_em[panel_models, low_or_family],
+  low_ci_lower_pct = 100 * em_ci_lo[panel_models, low_or_family],
+  low_ci_upper_pct = 100 * em_ci_hi[panel_models, low_or_family],
+  high_or_family = high_or_family,
+  high_success_pct = 100 * rate_em[panel_models, high_or_family],
+  high_ci_lower_pct = 100 * em_ci_lo[panel_models, high_or_family],
+  high_ci_upper_pct = 100 * em_ci_hi[panel_models, high_or_family],
+  diff_pp = 100 * (rate_em[panel_models, low_or_family] - rate_em[panel_models, high_or_family]),
+  diff_ci_lower_pp = gap_ci_pp[1, ],
+  diff_ci_upper_pp = gap_ci_pp[2, ],
+  row.names = NULL
+)
+cat("Part 3 EM instruction success (%), low-OR minus high-OR difference (pp),",
+    "and paired 95% intervals conditional on selection:\n")
+print(family_contrast, digits = 4, row.names = FALSE)
+
 # ----------------------------------------
 # 3.5 Heatmap：EM 成功率与相对强弱
 # ----------------------------------------
 #
 # 原始版里强模型每一格都高，只会重现整体排名；相对强弱版扣掉「模型整体能力」与「类别整体难度」后，才看得出各模型的专长与弱点。
 
-# 类别顺序：依组合内平均 EM 成功率，由难到易
-family_order  <- names(sort(colMeans(rate_em[panel_models, , drop = FALSE])))
+# 图表依 Part 2 的整题成功 OR 从低到高排列；EM 和 Ward 距离使用全部类别。
+family_order  <- family_odds$family
 family_labels <- setNames(
   paste0(family_order, " (n=", n_inst_fam[family_order], ")"),
   family_order
@@ -724,7 +808,7 @@ p_heat_raw <- ggplot(d_raw, aes(x = family, y = model_name, fill = value)) +
                      guide = "none") +
   labs(
     title = "Instruction-level Success Rate by Family (EM, all prompts)",
-    subtitle = "n = number of instructions; columns ordered from hardest to easiest",
+    subtitle = "n = number of instructions; columns follow Part 2 prompt-success odds ratios (low to high)",
     x = NULL, y = NULL
   ) +
   heat_theme
@@ -771,7 +855,7 @@ sil_width <- sapply(k_grid, function(k) {
   mean(cluster::silhouette(cutree(hc_all, k), d_all)[, "sil_width"])
 })
 k_best <- k_grid[which.max(sil_width)]
-data.frame(k = k_grid, avg_silhouette = round(sil_width, 3))
+print(data.frame(k = k_grid, avg_silhouette = round(sil_width, 3)))
 cat("选择的群数 k =", k_best, "\n")
 
 cl_all <- cutree(hc_all, k_best)
@@ -846,11 +930,11 @@ cluster_stability <- sapply(sort(unique(cl_all)), function(g) {
   mean(sub[upper.tri(sub)])
 })
 
-data.frame(
+print(data.frame(
   cluster       = sort(unique(cl_all)),
   n_models      = as.vector(table(cl_all)),
   co_clustering = round(cluster_stability, 3)
-)
+))
 
 
 # ----------------------------------------
@@ -869,7 +953,7 @@ rank_mat <- apply(-rate_em[panel_models, , drop = FALSE], 2, rank,
                   ties.method = "average")
 rank_table <- data.frame(overall_rank = seq_along(panel_models),
                          rank_mat[, family_order], check.names = FALSE)
-rank_table
+print(rank_table)
 
 # Kendall's W（含 ties 校正）
 kendall_w <- function(rate_mat) {
@@ -887,12 +971,12 @@ kendall_w <- function(rate_mat) {
 kw_obs  <- kendall_w(rate_em[panel_models, , drop = FALSE])
 kw_boot <- sapply(seq_len(B_boot), function(b) kendall_w(boot_em[b, panel_models, ]))
 
-data.frame(
+print(data.frame(
   set      = c("Panel models", "All 122 models"),
   W        = round(c(kw_obs, kendall_w(rate_em)), 3),
   ci_lower = c(round(quantile(kw_boot, 0.025), 3), NA),
   ci_upper = c(round(quantile(kw_boot, 0.975), 3), NA)
-)
+))
 
 
 # ----------------------------------------
@@ -946,7 +1030,7 @@ summarize_pair_tests <- function(pt) {
 }
 
 pair_tests <- run_pair_tests(rate_em, boot_em)
-summarize_pair_tests(pair_tests)
+print(summarize_pair_tests(pair_tests))
 
 # 未校正 p < 0.05 的反转（探索用）
 rev_sig <- subset(pair_tests, diff < 0 & p_boot < 0.05)
@@ -1002,22 +1086,22 @@ print(compare_versions, digits = 3, row.names = FALSE)
 # 相对强弱的一致性（全部模型 × 类别）
 rel_all_single  <- relative_strength(rate_single, n_single)
 rel_all_overlap <- relative_strength(rate_overlap, n_overlap)
-data.frame(
+print(data.frame(
   comparison  = c("single vs EM", "overlap vs EM"),
   cor_relative_strength = round(c(cor(as.vector(rel_all_single), as.vector(rel_all)),
                                   cor(as.vector(rel_all_overlap), as.vector(rel_all))), 3)
-)
+))
 
 # CI 宽度（组合内模型平均，百分点）
 # 注意：单一指令版在 100% 的格子会出现宽度为 0 的退化 CI
 ci_lo_single <- apply(boot_single, c(2, 3), quantile, probs = 0.025)
 ci_hi_single <- apply(boot_single, c(2, 3), quantile, probs = 0.975)
-data.frame(
+print(data.frame(
   family         = families,
   ci_width_single_pp = round(100 * colMeans((ci_hi_single - ci_lo_single)[panel_models, , drop = FALSE]), 2),
   ci_width_em_pp     = round(100 * colMeans((em_ci_hi - em_ci_lo)[panel_models, , drop = FALSE]), 2),
   row.names = NULL
-)
+))
 
 
 # 分群一致性：用单一指令版 / 重叠版重做分群，与 EM 版比较（同样的 k）
@@ -1029,19 +1113,19 @@ print(table(EM = cl_all, Single = cl_single))
 cat("\nEM vs 重叠版：\n")
 print(table(EM = cl_all, Overlap = cl_overlap))
 
-data.frame(
+print(data.frame(
   comparison = c("EM vs single", "EM vs overlap"),
   ARI = round(c(adj_rand(cl_all, cl_single), adj_rand(cl_all, cl_overlap)), 3)
-)
+))
 
 
 # 「是否全面领先」的结论：单一指令版重做一次排名反转检验
 pair_tests_single <- run_pair_tests(rate_single, boot_single)
-merge(
+print(merge(
   setNames(summarize_pair_tests(pair_tests), c("result", "EM")),
   setNames(summarize_pair_tests(pair_tests_single), c("result", "Single")),
   by = "result", sort = FALSE
-)
+))
 
 
 # ----------------------------------------
@@ -1108,7 +1192,7 @@ hc_keep  <- hclust(d_keep, method = "ward.D2")
 sil_keep <- sapply(k_grid, function(k) {
   mean(cluster::silhouette(cutree(hc_keep, k), d_keep)[, "sil_width"])
 })
-data.frame(k = k_grid, avg_silhouette = round(sil_keep, 3))
+print(data.frame(k = k_grid, avg_silhouette = round(sil_keep, 3)))
 
 # 用相同的 k 比较分群
 cl_keep <- cutree(hc_keep, k_best)
@@ -1136,10 +1220,10 @@ wss <- function(X, cl) sum(sapply(unique(cl), function(g) {
   sum(sweep(Xg, 2, colMeans(Xg))^2)
 }))
 
-data.frame(
+print(data.frame(
   method = c("Ward", "k-means"),
   within_SS = round(c(wss(rel_all, cl_all), km$tot.withinss), 1)
-)
+))
 
 print(table(Ward = cl_all, KMeans = km$cluster))
 cat("ARI（Ward vs k-means）：", round(adj_rand(cl_all, km$cluster), 3), "\n")
@@ -1148,23 +1232,26 @@ cat("ARI（Ward vs k-means）：", round(adj_rand(cl_all, km$cluster), 3), "\n")
 map <- apply(table(km$cluster, cl_all), 1, which.max)   # 名称 = k-means 群，值 = Ward 群
 mapped <- map[as.character(km$cluster)]
 diff_models <- names(cl_all)[mapped != cl_all]
-data.frame(
+print(data.frame(
   model   = diff_models,
   ward    = cl_all[diff_models],
   kmeans  = km$cluster[diff_models],
   row.names = NULL
-)
+))
 
 
-# Stage 4: Bayesian hierarchical logistic model, odds ratios, and comparison with Stage 3
+} # Part 3
+
+# Part 4. Bayesian hierarchical logistic model, odds ratios, and comparison with Part 2
+if ("4" %in% run_parts) {
 #
-# 可单独执行（不需要先跑 Stage 1–3）；若已跑过 Stage 1–2，会沿用 panel_models，并在 4.6 与 rel_panel 对照。
+# 可以单独拟合；Part 2 的 CSV 提供类别 OR 对照，若在同一会话执行 Part 3，4.6 也对照 rel_panel。
 # 需要的套件：brms（需要 Stan 工具链：rstan 或 cmdstanr）、ggplot2、bayesplot
 #
 # 模型（与 Final Project (Stage 4 OR corrected).R 相同）：
 #   success ~ 1 + family_* + prompt_words_z
 #             + (1 + family_* || model_name) + (1 | item_id)
-#   前 15 名模型 × 534 题；constraint_count 不进入模型（与 family_* 高度共线，与 Stage 3 notebook 一致）
+#   前 15 名模型 × 534 题；constraint_count 不进入模型（与 family_* 高度共线，与 Part 2 notebook 一致）
 #################################################################################################
 
 library(brms)
@@ -1181,7 +1268,14 @@ ifeval_meta_total <- read.csv("ifeval_merged_analysis.csv")
 
 families <- sort(unique(ifeval_meta$instruction_family))
 fam_cols <- paste0("family_", families)
-# panel_models：观察准确率前 15 名（与 Stage 1 的 stability_sorted[1:15] 相同）
+comparison_features <- c(fam_cols, "prompt_words")
+or_part2 <- setNames(rep(NA_real_, length(comparison_features)), comparison_features)
+if (file.exists("part2_odds_ratios.csv")) {
+  or_part2 <- read_part2_odds(families)
+} else {
+  message("Run Part 2 to include the logistic family odds ratios in the Part 4 comparison.")
+}
+# panel_models：观察准确率前 15 名（与 Part 1 的 stability_sorted[1:15] 相同）
 if (!exists("panel_models")) {
   acc <- rowMeans(as.matrix(ifeval_binary[, -1]))
   panel_models <- as.character(ifeval_binary$model_name[order(acc, decreasing = TRUE)][1:15])
@@ -1196,7 +1290,7 @@ print(panel_models)
 d4 <- subset(ifeval_meta_total, model_name %in% panel_models)
 d4$n_instr <- d4$constraint_count            # 只在 4.6 的 PPC 中用来分组，不进入模型
 
-# prompt_words：与 Stage 3 notebook 相同（prompt.str.split().str.len()，以空白分隔的词数）
+# prompt_words：与 Part 2 notebook 相同（prompt.str.split().str.len()，以空白分隔的词数）
 # 标准化与 StandardScaler 相同：减均值、除以总体标准差（分母 n）
 d4$prompt_words   <- lengths(regmatches(d4$prompt, gregexpr("[^[:space:]]+", d4$prompt)))
 pw_mean           <- mean(d4$prompt_words)
@@ -1270,7 +1364,7 @@ print(mcmc_plot(fit4, type = "dens_overlay", variable = mcmc_vars, facet_args = 
 # ---------------------------------------
 
 # ----------------------------------------
-# 4.4 Odds ratio：后验摘要与 Stage 3 对照
+# 4.4 Odds ratio：后验摘要与 Part 2 对照
 # ----------------------------------------
 #
 # family_*：含有该类指令 vs 不含时，成功几率的倍数（其他类别与模型固定）
@@ -1279,11 +1373,9 @@ print(mcmc_plot(fit4, type = "dens_overlay", variable = mcmc_vars, facet_args = 
 # 计算方式（与原版的差别）：
 # 1. 对每个 MCMC 抽样计算 OR，再取后验中位数与 2.5% / 97.5% 分位数
 #    （原版用 exp(后验均值 β)，但 exp(E[β]) ≠ E[exp(β)]）
-# 2. 本模型有 prompt 随机效应，β 是「同一道题内」的条件 OR；Stage 3 没有，是对所有题平均的边际 OR。
-#    为了与 Stage 3 放在同一尺度，换算为近似边际 OR：β_marg = β / sqrt(1 + c² σ_u²)，c = 16√3 / (15π)
-# 3. Stage 3 对照两组：
-#    OR_stage3       = notebook 结果（122 个模型，C = 1000）
-#    OR_stage3_top15 = 同一 Stage 3 设定，只用前 15 名模型重新拟合（与本模型数据相同，比较最公平）
+# 2. 本模型有 prompt 随机效应，β 是「同一道题内」的条件 OR；Part 2 没有，是对所有题平均的边际 OR。
+#    为了与 Part 2 放在同一尺度，换算为近似边际 OR：β_marg = β / sqrt(1 + c² σ_u²)，c = 16√3 / (15π)
+# 3. 按特征名匹配 Part 2 以训练集估计的类别 OR 和标准化 prompt 词数 OR。
 or_terms  <- c(fam_cols, "prompt_words_z")
 or_labels <- c(families, "prompt_words (per SD)")
 
@@ -1294,19 +1386,12 @@ sigma_u    <- as.vector(unclass(as_draws_matrix(fit4, variable = "sd_item_id__In
 c2       <- (16 * sqrt(3) / (15 * pi))^2                                  # ≈ 0.346
 or_draws <- exp(sweep(beta_draws, 1, 1 / sqrt(1 + c2 * sigma_u^2), "*"))  # 每个抽样的边际 OR
 
-# Stage 3 notebook 结果（Logistic Regression, CART And XGBoost.ipynb §4.4）
-or_stage3 <- c(
-  change_case = 0.0861, language = 0.1687, combination = 0.3545,
-  length_constraints = 0.3764, keywords = 0.5319, startend = 0.5839,
-  punctuation = 0.6406, detectable_format = 0.7880, detectable_content = 0.9484,
-  "prompt_words (per SD)" = 0.9619
-)
 or_bayes <- data.frame(
   family    = or_labels,
   OR        = apply(or_draws, 2, median),
   OR_lower  = apply(or_draws, 2, quantile, 0.025),
   OR_upper  = apply(or_draws, 2, quantile, 0.975),
-  OR_stage3 = unname(or_stage3[or_labels]),
+  OR_part2  = unname(or_part2[comparison_features]),
   row.names = NULL
 )
 or_bayes <- or_bayes[order(or_bayes$OR), ]
@@ -1316,12 +1401,12 @@ p_or <- ggplot(or_bayes, aes(y = factor(family, levels = family))) +
   geom_vline(xintercept = 1, linetype = "dashed") +
   geom_segment(aes(x = OR_lower, xend = OR_upper, yend = factor(family, levels = family)),
                color = "#2C7FB8", linewidth = 1.2) +
-  geom_point(aes(x = OR,        color = "Stage 4 Bayesian (top 15)",     shape = "Stage 4 Bayesian (top 15)"),     size = 2.8) +
-  geom_point(aes(x = OR_stage3, color = "Stage 3 logistic (122 models)", shape = "Stage 3 logistic (122 models)"), size = 2.8) +
-  scale_color_manual(name = NULL, values = c("Stage 4 Bayesian (top 15)"     = "#D95F02",
-                                             "Stage 3 logistic (122 models)" = "black")) +
-  scale_shape_manual(name = NULL, values = c("Stage 4 Bayesian (top 15)"     = 16,
-                                             "Stage 3 logistic (122 models)" = 18)) +
+  geom_point(aes(x = OR,        color = "Part 4 Bayesian (top 15)",     shape = "Part 4 Bayesian (top 15)"),     size = 2.8) +
+  geom_point(aes(x = OR_part2, color = "Part 2 logistic (122 models)", shape = "Part 2 logistic (122 models)"), size = 2.8, na.rm = TRUE) +
+  scale_color_manual(name = NULL, values = c("Part 4 Bayesian (top 15)"     = "#D95F02",
+                                             "Part 2 logistic (122 models)" = "black")) +
+  scale_shape_manual(name = NULL, values = c("Part 4 Bayesian (top 15)"     = 16,
+                                             "Part 2 logistic (122 models)" = 18)) +
   scale_x_log10() +
   labs(title = "Posterior Odds Ratios by Instruction Family (Bayesian, top 15 models)",
        subtitle = "Point = posterior median (marginal scale); bar = 95% credible interval",
@@ -1351,11 +1436,11 @@ gamma_tab$credible <- gamma_tab$lower > 0 | gamma_tab$upper < 0
 cat("\n可信区间不含 0 的「模型 × 类别」偏差：", sum(gamma_tab$credible), "/", nrow(gamma_tab), "\n")
 print(subset(gamma_tab, credible), digits = 3, row.names = FALSE)
 
-# 若已执行 Stage 2，与相对强弱 rel_panel 对照
+# 若已执行 Part 3，与相对强弱 rel_panel 对照
 if (exists("rel_panel")) {
   gamma_mat <- tapply(gamma_tab$gamma, list(gamma_tab$model, gamma_tab$family), identity)
   gamma_mat <- gamma_mat[panel_models, families]
-  cat("γ 与 Stage 2 相对强弱的相关：",
+  cat("γ 与 Part 3 相对强弱的相关：",
       round(cor(as.vector(gamma_mat), as.vector(rel_panel[panel_models, families])), 3), "\n")
 }
 
@@ -1423,7 +1508,8 @@ p_ppc <- ggplot(ppc_plot, aes(y = statistic)) +
   geom_point(aes(x = rep_mean), color = "grey30", size = 2) +
   geom_point(aes(x = observed), color = "#D95F02", size = 3, shape = 18) +
   labs(title = "Posterior Predictive Checks (500 replicated datasets)",
-       subtitle = "Grey bar = 95% of replicated values; dark dot = replicated mean; orange diamond = observed",,
+       subtitle = "Grey bar = 95% of replicated values; dark dot = replicated mean; orange diamond = observed",
        x = "Pass rate", y = NULL) +
   theme_minimal(base_size = 12)
 print(p_ppc)
+} # Part 4
