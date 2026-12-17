@@ -102,13 +102,13 @@ stability$ci_width_pp <-
 
 ### 7. Check the first 15 models
 
-### 7. 计算排名稳定性，选取原始准确率前 15 的模型
+### 7. Assess rank stability for the top 15 models by observed accuracy
 
-# boot_result$t 的列顺序应与创建 Bootstrap 时的模型顺序一致。
-# 以下假设 Bootstrap 使用的是原始 ifeval_binary 的行顺序。
+# The columns of boot_result$t must follow the model order used for bootstrapping.
+# Assume the bootstrap used the original row order of ifeval_binary.
 bootstrap_model_names <- as.character(ifeval_binary$model_name)
 
-# 检查模型数量与名称，防止匹配错误
+# Check model counts and names to prevent mismatches
 stopifnot(
   ncol(boot_result$t) == length(bootstrap_model_names),
   !anyNA(bootstrap_model_names),
@@ -117,15 +117,15 @@ stopifnot(
   !anyNA(boot_result$t)
 )
 
-# 每次 Bootstrap 中，对所有模型按准确率降序排名
-# 行：Bootstrap 次数；列：模型
+# Rank all models by decreasing accuracy in each bootstrap replicate
+# Rows are bootstrap replicates and columns are models
 bootstrap_ranks <- t(apply(
   boot_result$t,
   1,
   function(x) rank(-x, ties.method = "average")
 ))
 
-# 根据名称匹配 stability 中的模型与 Bootstrap 结果
+# Match models in stability to the bootstrap results by name
 model_index <- match(
   as.character(stability$model_name),
   bootstrap_model_names
@@ -133,15 +133,15 @@ model_index <- match(
 
 stopifnot(!anyNA(model_index))
 
-# 添加平均排名及进入前 15 名的频率
-# 即使 stability 之前排序过，也能按模型名称正确赋值
+# Add the mean rank and frequency of finishing in the top 15
+# Match by name so the assignments remain correct even if stability was sorted
 stability$mean_rank <-
   colMeans(bootstrap_ranks)[model_index]
 
 stability$top15_frequency_pct <-
   100 * colMeans(bootstrap_ranks <= 15)[model_index]
 
-# 完成所有指标计算后，再排序并提取前 15
+# Sort and select the top 15 after computing all metrics
 stability_sorted <- stability[
   order(stability$accuracy_pct, decreasing = TRUE),
 ]
@@ -157,13 +157,13 @@ print(
 )
 
 ### 8. Create plot
-# 将准确率最高的模型放在图表顶部
+# Place the most accurate model at the top of the plot
 stability_first_15$model_name <- factor(
   as.character(stability_first_15$model_name),
   levels = rev(as.character(stability_first_15$model_name))
 )
 
-# 三张图共用的主题
+# Common theme for all three plots
 plot_theme <- theme_minimal(base_size = 12) +
   theme(
     panel.grid.major.y = element_blank(),
@@ -172,7 +172,7 @@ plot_theme <- theme_minimal(base_size = 12) +
   )
 
 
-#### Plot 1：准确率及 Bootstrap 95% 置信区间
+#### Plot 1 — Accuracy and 95% bootstrap confidence intervals
 
 p1 <- ggplot(stability_first_15, aes(y = model_name)) +
   geom_segment(
@@ -200,7 +200,7 @@ p1 <- ggplot(stability_first_15, aes(y = model_name)) +
 print(p1)
 
 
-#### Plot 2：Bootstrap 标准误，单位为百分点
+#### Plot 2 — Bootstrap standard errors in percentage points
 
 p2 <- ggplot(
   stability_first_15,
@@ -229,7 +229,7 @@ p2 <- ggplot(
 print(p2)
 
 
-#### Plot 3：Bootstrap 中进入前 15 名的频率
+#### Plot 3 — Frequency of ranking in the top 15 across bootstrap replicates
 
 p3 <- ggplot(
   stability_first_15,
@@ -259,7 +259,7 @@ p3 <- ggplot(
 
 print(p3)
 
-#### Plot 4：相邻名次差异（粗线 = 95% 区间，细线 = Bonferroni 区间）
+#### Plot 4 — Gaps between adjacent ranks (thick lines for 95% intervals, thin lines for Bonferroni intervals)
 adjacent$pair <- factor(paste(adjacent$model_a, "vs", adjacent$model_b),
                         levels = rev(paste(adjacent$model_a, "vs", adjacent$model_b)))
 
@@ -280,10 +280,10 @@ print(p4)
 #################################################################################################Stage 2
 
 # Stage 2: Subgroup Heterogeneity and Error-Profile Clustering
-# 可单独执行；若先执行 Stage 1（有 boot_result），会自动沿用 Stage 1 的 Bootstrap 重抽样
+# Run independently or reuse the Stage 1 bootstrap samples if boot_result exists
 
 # ============================================================
-# Setup（让 Stage 2 可以单独执行）
+# Setup for running Stage 2 independently
 # ============================================================
 
 library(ggplot2)
@@ -291,7 +291,7 @@ library(boot)
 ifeval_meta   <- read.csv("Data/openeval_item_instruction_metadata_long.csv")
 ifeval_binary <- read.csv("Data/openeval_ifeval_only_binary_matrix.csv")
 
-# Stage 2 用到 Stage 1 的 stability_sorted（依观察准确率排序的模型名单）
+# Stage 2 uses stability_sorted from Stage 1, which lists models by observed accuracy
 stability_sorted <- data.frame(
   model_name   = as.character(ifeval_binary$model_name),
   accuracy_pct = 100 * rowMeans(ifeval_binary[, 2:535])
@@ -300,43 +300,43 @@ stability_sorted <- stability_sorted[order(stability_sorted$accuracy_pct, decrea
 
 
 # ============================================================
-# Part 3. Stage 2：分组异质性与错误型态分群
+# Part 3. Stage 2 — Heterogeneity across categories and clustering of error patterns
 # ============================================================
 #
-# 研究问题：顶尖模型是否在每一类指令上都领先，还是各有擅长与不擅长的类别？
+# Do the top models lead in every instruction category, or does each have distinct strengths and weaknesses?
 #
-# 分析逻辑：
+# Analysis plan
 #
-# 1. **问题（3.1）**：结果只记录整题是否全部通过。多指令 prompt 失败时，不知道是哪一条指令没过；若直接算进每一类，一类的失败会「传染」给同题的其他类。
-# 2. **验证假设（3.2）**：检验同一题的各条指令是否近似独立。
-# 3. **方法（3.3–3.4）**：在独立假设下，用 EM 把多指令题的失败按概率分摊给各条指令，用全部 534 题估计「模型 × 类别」的指令层级成功率；不确定性用 paired clustered bootstrap。
-# 4. **分析（3.5–3.7）**：以 EM 估计值做 heatmap、错误型态分群、「是否全面领先」的检定。
-# 5. **验证（3.8–3.9）**：与单一指令版（不需假设）、重叠版（有失败传染）比较；并检查资料异常值对结论的影响。
-# 6. **附录 A**：以 k-means 检查分群结果是否受演算法影响。
+# 1. **Problem (3.1)** — We observe only whether a prompt passes all instructions. When a prompt with multiple instructions fails, we cannot tell which instruction failed. Counting the failure in every category can penalize unrelated categories in the same prompt.
+# 2. **Check the assumption (3.2)** — Test whether instructions within a prompt are approximately independent.
+# 3. **Method (3.3–3.4)** — Assuming independence, use EM to assign failures probabilistically to individual instructions. Estimate instruction success rates by model and category from all 534 prompts and quantify uncertainty with a paired cluster bootstrap.
+# 4. **Analysis (3.5–3.7)** — Use EM estimates to create heatmaps, cluster error patterns and test whether the leading models dominate every category.
+# 5. **Validation (3.8–3.9)** — Compare with the single-instruction approach (no independence assumption) and the overlapping approach (failure spillover). Check how outliers affect the conclusions.
+# 6. **Appendix A** — Use k-means to assess sensitivity to the clustering algorithm.
 #
 
 # ----------------------------------------
-# 3.0 数据准备、抽样设定与工具函数
+# 3.0 Data preparation, sampling settings and helper functions
 # ----------------------------------------
 
-# Stage 2 使用的模型组合：默认与 Stage 1 相同（观察准确率前 15 名）
-# 若团队改用其他组合，只要修改这一行
+# By default, Stage 2 uses the same panel as Stage 1 (top 15 by observed accuracy)
+# Change only this line to select a different panel
 panel_models <- as.character(stability_sorted$model_name[1:15])
 
-# 0/1 矩阵：行 = 模型，列 = prompt
+# Binary matrix with one row per model and one column per prompt
 Y <- as.matrix(ifeval_binary[, 2:535])
 rownames(Y) <- as.character(ifeval_binary$model_name)
 item_ids <- colnames(Y)
 stopifnot(all(panel_models %in% rownames(Y)))
 
-# 每个 prompt 的指令数
+# Number of instructions per prompt
 n_instr <- as.integer(table(ifeval_meta$item_id)[item_ids])
 names(n_instr) <- item_ids
 is_single <- n_instr == 1
 
 families <- sort(unique(ifeval_meta$instruction_family))
 
-# prompt × 类别 的归属矩阵（TRUE/FALSE；同一 prompt 有两条同类指令只算一次）
+# Logical prompt-by-category membership matrix (count each category only once per prompt)
 item_family <- unique(ifeval_meta[, c("item_id", "instruction_family")])
 Z <- unclass(table(
   factor(item_family$item_id, levels = item_ids),
@@ -344,21 +344,21 @@ Z <- unclass(table(
 )) > 0
 stopifnot(identical(rownames(Z), item_ids))
 
-# prompt × 类别 的指令条数（不去重：两条 keywords 记 2）
+# Instruction counts by prompt and category (two keywords instructions count as two)
 C_count <- unclass(table(
   factor(ifeval_meta$item_id, levels = item_ids),
   factor(ifeval_meta$instruction_family, levels = families)
 ))
 
-# 每一类对应的 prompt（列索引）
+# Column indices of prompts in each category
 items_single  <- lapply(families, function(f) which(Z[, f] & is_single))
 items_overlap <- lapply(families, function(f) which(Z[, f]))
 names(items_single)  <- families
 names(items_overlap) <- families
 
-n_single   <- sapply(items_single, length)    # 单一指令 prompt 数
-n_overlap  <- sapply(items_overlap, length)   # 含该类指令的 prompt 数
-n_inst_fam <- colSums(C_count)                # 该类的指令总条数（EM 使用）
+n_single   <- sapply(items_single, length)    # Number of single-instruction prompts
+n_overlap  <- sapply(items_overlap, length)   # Number of prompts containing this category
+n_inst_fam <- colSums(C_count)                # Total instructions in this category for EM
 
 n_table <- data.frame(
   family         = families,
@@ -369,7 +369,7 @@ n_table <- data.frame(
 n_table[order(-n_table$n_instructions), ]
 
 
-# 「模型 × 类别」成功率；w = 每个 prompt 的权重（Bootstrap 中被抽到的次数）
+# Success rates by model and category. Each prompt weight w is its bootstrap multiplicity.
 family_rates <- function(Y, items_list, w = rep(1, ncol(Y))) {
   out <- sapply(items_list, function(idx) {
     as.vector(Y[, idx, drop = FALSE] %*% w[idx]) / sum(w[idx])
@@ -378,7 +378,7 @@ family_rates <- function(Y, items_list, w = rep(1, ncol(Y))) {
   out
 }
 
-# 宽表 → 长表
+# Reshape from wide to long format
 to_long <- function(mat) {
   data.frame(
     model_name = rep(rownames(mat), times = ncol(mat)),
@@ -388,18 +388,18 @@ to_long <- function(mat) {
   )
 }
 
-# 相对强弱：经验 logit 扣掉模型平均（整体能力）与类别平均（整体难度）后的残差
-# 正值 = 该模型在这类指令上比预期好；负值 = 比预期差
+# Relative strength is the empirical logit after removing model means (ability) and category means (difficulty)
+# Positive values indicate better performance than expected in this category and negative values indicate worse performance
 relative_strength <- function(rate, n_vec) {
   n_mat <- matrix(n_vec[colnames(rate)], nrow(rate), ncol(rate), byrow = TRUE)
   succ  <- rate * n_mat
-  L <- log((succ + 0.5) / (n_mat - succ + 0.5))   # +0.5 平滑，避免 0% 或 100% 变成无限大
-  L <- sweep(L, 1, rowMeans(L))                   # 扣掉模型平均
-  L <- sweep(L, 2, colMeans(L))                   # 扣掉类别平均
+  L <- log((succ + 0.5) / (n_mat - succ + 0.5))   # Add 0.5 to avoid infinite logits at 0% and 100%
+  L <- sweep(L, 1, rowMeans(L))                   # Subtract model means
+  L <- sweep(L, 2, colMeans(L))                   # Subtract category means
   L
 }
 
-# Adjusted Rand Index：比较两种分群的一致程度（1 = 完全相同，0 = 与随机一样）
+# The adjusted Rand index measures agreement between clusterings (1 for perfect agreement, 0 for chance agreement)
 adj_rand <- function(a, b) {
   tab   <- table(a, b)
   comb2 <- function(x) x * (x - 1) / 2
@@ -419,9 +419,9 @@ heat_theme <- theme_minimal(base_size = 11) +
   )
 
 
-# Bootstrap 抽样设定：以 prompt 为单位重抽，所有模型、所有类别共用同一组（paired）
-# W 的每一行 = 一次 Bootstrap 中每个 prompt 被抽到的次数
-# 若已执行 Stage 1，直接沿用 Stage 1 的重抽样，两个阶段使用同一组 Bootstrap 样本
+# Paired bootstrap sampling uses the same resampled prompts for every model and category
+# Each row of W gives the number of times each prompt was drawn in one bootstrap replicate
+# Reuse the Stage 1 draws when available so both stages use the same bootstrap samples
 B_boot <- 1000
 
 if (exists("boot_result")) {
@@ -436,14 +436,14 @@ if (exists("boot_result")) {
 B_boot <- nrow(W)
 stopifnot(ncol(W) == ncol(Y))
 
-# 单一指令版的 Bootstrap（计算很快，供 3.2 与 3.8 使用）
+# Fast single-instruction bootstrap for Sections 3.2 and 3.8
 boot_single <- array(NA_real_, dim = c(B_boot, nrow(Y), length(families)),
                      dimnames = list(NULL, rownames(Y), families))
 boot_n_single <- matrix(NA_real_, B_boot, length(families),
                         dimnames = list(NULL, families))
 for (f in families) {
   idx <- items_single[[f]]
-  num <- W[, idx, drop = FALSE] %*% t(Y[, idx, drop = FALSE])   # B × 模型数
+  num <- W[, idx, drop = FALSE] %*% t(Y[, idx, drop = FALSE])   # B rows by number of models
   den <- rowSums(W[, idx, drop = FALSE])
   boot_single[, , f]  <- num / den
   boot_n_single[, f]  <- den
@@ -452,15 +452,15 @@ stopifnot(!anyNA(boot_single))
 
 
 # ----------------------------------------
-# 3.1 问题：失败传染
+# 3.1 The problem of failure spillover
 # ----------------------------------------
 #
-# 单一指令版只用只有一条指令的 prompt（失败可明确归因，但只用到 305 题）；重叠版用所有含该类指令的 prompt（用到全部题目，但同题其他指令的失败也被算进来）。
+# The single-instruction approach gives unambiguous attribution for only 305 prompts. The overlapping approach uses all prompts containing each category but also counts failures caused by other instructions in the same prompt.
 
 rate_single  <- family_rates(Y, items_single)
 rate_overlap <- family_rates(Y, items_overlap)
 
-# 每一类：全部 122 个模型的平均成功率
+# Mean success rate across all 122 models for each category
 contagion <- data.frame(
   family            = families,
   multi_share       = sapply(items_overlap, function(idx) mean(n_instr[idx] > 1)),
@@ -471,7 +471,7 @@ contagion <- data.frame(
 )
 print(contagion[order(contagion$diff_pp), ], digits = 3, row.names = FALSE)
 
-# 例子：deepseek-v3 的 keywords，按「同题是否也有 change_case」拆开
+# Example for deepseek-v3 on keywords, split by whether the prompt also includes change_case
 ex <- "deepseek-v3"
 if (ex %in% rownames(Y)) {
   kw      <- which(Z[, "keywords"])
@@ -488,17 +488,17 @@ if (ex %in% rownames(Y)) {
 
 
 # ----------------------------------------
-# 3.2 检验独立假设
+# 3.2 Check the independence assumption
 # ----------------------------------------
 #
-# 若同一题的各条指令互不影响，多指令 prompt 的通过率 = 各条指令成功率相乘。用单一指令版估计各类成功率，预测多指令 prompt 的通过率，与实际值比较。实际 − 预测接近 0，代表独立假设大致成立，这也是 3.3 EM 方法的前提。
+# Under independence, the prompt pass probability is the product of individual instruction success probabilities. Use single-instruction category rates to predict pass rates for multi-instruction prompts. An observed minus predicted difference near zero supports the independence assumption used by EM in Section 3.3.
 
-# 独立假设下的预测通过率：各条指令成功率相乘 = exp( log(p) %*% 条数 )
+# Under independence, multiply instruction probabilities using exp(log(p) %*% counts)
 predict_indep <- function(rate, n_vec) {
   stopifnot(identical(colnames(rate), colnames(C_count)))
   n_mat <- matrix(n_vec[colnames(rate)], nrow(rate), ncol(rate), byrow = TRUE)
-  p <- (rate * n_mat + 0.5) / (n_mat + 1)    # 平滑，避免 log(0)
-  exp(log(p) %*% t(C_count))                 # 模型 × prompt
+  p <- (rate * n_mat + 0.5) / (n_mat + 1)    # Smooth to avoid log(0)
+  exp(log(p) %*% t(C_count))                 # Models by prompts
 }
 
 overall_acc <- rowMeans(Y)
@@ -524,7 +524,7 @@ independence <- do.call(rbind, lapply(2:3, function(kk) {
 independence$gap_pp <- 100 * (independence$observed - independence$predicted_indep)
 print(independence, digits = 3, row.names = FALSE)
 
-# Bootstrap CI：实际 − 预测（全部模型平均）
+# Bootstrap CI for the observed minus predicted rate averaged across all models
 gap_boot <- t(sapply(seq_len(B_boot), function(b) {
   w      <- W[b, ]
   pred_b <- predict_indep(boot_single[b, , ], boot_n_single[b, ])
@@ -544,49 +544,49 @@ data.frame(
 
 
 # ----------------------------------------
-# 3.3 EM：用全部 534 题估计指令层级成功率
+# 3.3 EM estimation of instruction success rates using all 534 prompts
 # ----------------------------------------
 #
-# 要估的参数：p[m, f] = 模型 m 做对一条 f 类指令的概率。
+# Estimate p[m, f], the probability that model m satisfies an instruction in category f.
 #
-# - 观察到的：整题结果 Y（全部通过 = 1）。
-# - 缺失的：每一条指令各自是否通过。
-# - 假设：同一题的各条指令互相独立（3.2 支持），整题通过概率 = 各条指令 p 相乘。
+# - Observed outcome Y equals 1 if the prompt passes all instructions.
+# - Missing outcomes indicate whether each individual instruction passed.
+# - Assume instructions within a prompt are independent (supported by Section 3.2), so the prompt pass probability is the product of their probabilities.
 #
-# EM 反复执行两步直到收敛：
+# Repeat two EM steps until convergence
 #
-# - **E 步**：整题通过 → 每条指令都通过；整题失败 → 第 j 条仍通过的概率 = p_j × (1 − 其他指令 p 相乘) / (1 − 全部 p 相乘)，即把失败按概率分摊给各条指令。
-# - **M 步**：p[m, f] = 该类所有指令「预期通过数」÷ 该类指令数。
+# - **E-step** — If the prompt passes, every instruction passes. If it fails, instruction j still passes with probability p_j × (1 − product of the other probabilities) / (1 − product of all probabilities). This assigns failures probabilistically.
+# - **M-step** — Divide the expected number of successes in each category by its instruction count to update p[m, f].
 #
-# 单一指令题没有歧义，会把 p 锚定住；多指令题通过分摊补充信息。为加快收敛，使用 SQUAREM 外插加速（每轮执行两次 EM 步，沿收敛方向外插后再执行一次 EM 步），收敛结果与一般 EM 相同。
+# Single-instruction prompts anchor p with unambiguous outcomes. Multi-instruction prompts contribute through probabilistic attribution. SQUAREM takes two EM steps, extrapolates along the convergence direction and takes another EM step to reach the same solution faster.
 
-# w = 每个 prompt 的权重（Bootstrap 中被抽到的次数）；p_init = 起始值
+# w gives each prompt's bootstrap multiplicity and p_init supplies initial values
 em_family_rates <- function(Y, meta, families, w = rep(1, ncol(Y)),
                             p_init = NULL, tol = 1e-7, max_iter = 3000) {
-  inst_item <- match(meta$item_id, colnames(Y))               # 每条指令属于哪一题
-  inst_fam  <- match(meta$instruction_family, families)       # 每条指令属于哪一类
+  inst_item <- match(meta$item_id, colnames(Y))               # Prompt containing each instruction
+  inst_fam  <- match(meta$instruction_family, families)       # Category of each instruction
   stopifnot(!anyNA(inst_item), !anyNA(inst_fam))
 
-  item_pos <- match(inst_item, sort(unique(inst_item)))       # rowsum 结果的列对应
-  w_inst   <- w[inst_item]                                    # 每条指令的权重 = 所属题目的权重
+  item_pos <- match(inst_item, sort(unique(inst_item)))       # Column mapping for the rowsum result
+  w_inst   <- w[inst_item]                                    # Each instruction inherits its prompt's weight
   n_fam    <- as.vector(tapply(w_inst, factor(inst_fam, levels = seq_along(families)), sum))
-  fail     <- Y[, inst_item, drop = FALSE] == 0               # 模型 × 指令：所属题目失败
+  fail     <- Y[, inst_item, drop = FALSE] == 0               # Model-by-instruction indicator of prompt failure
 
-  # 一次 EM 步
+  # One EM step
   em_step <- function(p) {
-    P_inst   <- p[, inst_fam, drop = FALSE]                   # 模型 × 指令
-    log_prod <- rowsum(t(log(P_inst)), inst_item)             # 题 × 模型：log(全部通过概率)
-    prod_all <- exp(t(log_prod))[, item_pos, drop = FALSE]    # 模型 × 指令：所属题全部通过的概率
-    prod_oth <- prod_all / P_inst                             # 同题其他指令都通过的概率
+    P_inst   <- p[, inst_fam, drop = FALSE]                   # Models by instructions
+    log_prod <- rowsum(t(log(P_inst)), inst_item)             # Log probability of passing all instructions by prompt and model
+    prod_all <- exp(t(log_prod))[, item_pos, drop = FALSE]    # Probability of passing the entire prompt by model and instruction
+    prod_oth <- prod_all / P_inst                             # Probability of passing all other instructions in the same prompt
 
-    # E 步：每条指令实际通过的期望值
+    # E-step — Expected pass indicator for each instruction
     EZ <- P_inst * (1 - prod_oth) / (1 - prod_all)
     EZ[!fail] <- 1
 
-    # M 步：每个模型 × 类别的（加权）平均
+    # M-step — Weighted mean for each model and category
     num   <- t(rowsum(t(sweep(EZ, 2, w_inst, "*")), inst_fam))
     p_new <- sweep(num, 2, n_fam, "/")
-    pmin(pmax(unname(p_new), 1e-6), 1 - 1e-6)                 # 避免刚好 0 或 1
+    pmin(pmax(unname(p_new), 1e-6), 1 - 1e-6)                 # Avoid exact zeros and ones
   }
 
   p <- if (is.null(p_init)) {
@@ -595,7 +595,7 @@ em_family_rates <- function(Y, meta, families, w = rep(1, ncol(Y)),
     unname(p_init)
   }
 
-  # SQUAREM 加速
+  # SQUAREM acceleration
   n_eval <- 0
   converged <- FALSE
   for (it in seq_len(max_iter)) {
@@ -625,8 +625,8 @@ em_fit  <- em_family_rates(Y, ifeval_meta, families)
 rate_em <- em_fit$p
 cat("EM 步数：", em_fit$n_eval, "  是否收敛：", em_fit$converged, "\n")
 
-# 配适检查：EM 预测的整题通过率 vs 实际通过率（依指令数）
-pred_prompt <- exp(log(rate_em) %*% t(C_count))   # 模型 × 题
+# Check fit by comparing EM predictions with observed prompt pass rates by instruction count
+pred_prompt <- exp(log(rate_em) %*% t(C_count))   # Models by prompts
 data.frame(
   n_instructions = 1:3,
   n_prompts = sapply(1:3, function(kk) sum(n_instr == kk)),
@@ -634,22 +634,22 @@ data.frame(
   predicted = sapply(1:3, function(kk) mean(pred_prompt[, n_instr == kk]))
 )
 
-# 例子：deepseek-v3 的 keywords
+# Example for deepseek-v3 on keywords
 if (ex %in% rownames(Y)) {
   round(c(single  = rate_single[ex, "keywords"],
           overlap = rate_overlap[ex, "keywords"],
           em      = rate_em[ex, "keywords"]), 3)
 }
 
-# 组合内模型的 EM 成功率
+# EM success rates for the panel models
 round(rate_em[panel_models, ], 2)
 
 
 # ----------------------------------------
-# 3.4 Bootstrap：EM 估计值的 95% CI
+# 3.4 Bootstrap 95% confidence intervals for EM estimates
 # ----------------------------------------
 #
-# 每一轮用 3.0 的同一组权重 W 重跑一次 EM（以原始估计值为起始值）。共 B_boot 轮，需要数分钟；chunk 设定了 `cache = TRUE`，之后重新 knit 不必重算。
+# Refit EM from the original estimates using each row of W from Section 3.0. The B_boot replicates take several minutes. The chunk uses cache = TRUE to skip recomputation when knitting again.
 
 t_start <- Sys.time()
 
@@ -679,26 +679,26 @@ cell_em$ci_lower <- as.vector(em_ci_lo)
 cell_em$ci_upper <- as.vector(em_ci_hi)
 cell_em$n_instructions <- as.vector(n_inst_fam[cell_em$family])
 
-# 组合内模型：每一格的 EM 成功率与 95% CI
+# EM success rate and 95% CI for each panel model and category
 cell_em_panel <- subset(cell_em, model_name %in% panel_models)
 cell_em_panel <- cell_em_panel[order(cell_em_panel$family, -cell_em_panel$rate), ]
 print(cell_em_panel, digits = 3, row.names = FALSE)
 
 
 # ----------------------------------------
-# 3.5 Heatmap：EM 成功率与相对强弱
+# 3.5 Heatmaps of EM success rates and relative strengths
 # ----------------------------------------
 #
-# 原始版里强模型每一格都高，只会重现整体排名；相对强弱版扣掉「模型整体能力」与「类别整体难度」后，才看得出各模型的专长与弱点。
+# Raw rates largely reproduce the overall ranking because strong models score highly throughout. Removing model ability and category difficulty reveals individual strengths and weaknesses.
 
-# 类别顺序：依组合内平均 EM 成功率，由难到易
+# Order categories from hardest to easiest by mean EM success rate across the panel
 family_order  <- names(sort(colMeans(rate_em[panel_models, , drop = FALSE])))
 family_labels <- setNames(
   paste0(family_order, " (n=", n_inst_fam[family_order], ")"),
   family_order
 )
 
-# 画 heatmap 用的长表：模型依整体准确率排序（最高在上）
+# Long-format heatmap data with models ordered by overall accuracy (highest first)
 heat_df <- function(mat) {
   d <- to_long(mat[panel_models, family_order, drop = FALSE])
   d$model_name <- factor(d$model_name, levels = rev(panel_models))
@@ -709,11 +709,11 @@ heat_df <- function(mat) {
 
 
 # ----------------------------------------
-# Heatmap 1：EM 成功率
+# Heatmap 1 — EM success rates
 # ----------------------------------------
 
 d_raw <- heat_df(rate_em)
-thr   <- mean(range(d_raw$value))   # 深色格子用白字
+thr   <- mean(range(d_raw$value))   # Use white text on dark cells
 
 p_heat_raw <- ggplot(d_raw, aes(x = family, y = model_name, fill = value)) +
   geom_tile(color = "white") +
@@ -733,7 +733,7 @@ print(p_heat_raw)
 
 
 # ----------------------------------------
-# Heatmap 2：相对强弱
+# Heatmap 2 — Relative strengths
 # ----------------------------------------
 
 rel_panel <- relative_strength(rate_em[panel_models, , drop = FALSE], n_inst_fam)
@@ -756,16 +756,16 @@ print(p_heat_rel)
 
 
 # ----------------------------------------
-# 3.6 错误型态分群（Ward hierarchical clustering）
+# 3.6 Cluster error patterns using Ward's hierarchical clustering
 # ----------------------------------------
 #
-# 用每个模型在 9 类指令上的相对强弱向量（EM）分群。分群使用全部 122 个模型，较能看出整体结构。
+# Cluster all 122 models by their EM relative strengths across nine instruction categories to reveal the overall structure.
 
 rel_all <- relative_strength(rate_em, n_inst_fam)
 d_all   <- dist(rel_all)
 hc_all  <- hclust(d_all, method = "ward.D2")
 
-# 用平均 silhouette 选群数 k（cluster 套件为 R 内建的 recommended package）
+# Choose k by mean silhouette width using cluster, a recommended R package
 k_grid <- 2:8
 sil_width <- sapply(k_grid, function(k) {
   mean(cluster::silhouette(cutree(hc_all, k), d_all)[, "sil_width"])
@@ -783,21 +783,21 @@ plot(hc_all, hang = -1, cex = 0.5, xlab = "", sub = "",
 rect.hclust(hc_all, k = k_best, border = seq_len(k_best) + 1)
 
 
-# 每一群的平均相对强弱
+# Mean relative strengths by cluster
 cluster_profile <- aggregate(as.data.frame(rel_all),
                              by = list(cluster = cl_all), FUN = mean)
 cluster_profile$n_models      <- as.vector(table(cl_all))
 cluster_profile$mean_accuracy <- as.vector(tapply(overall_acc, cl_all, mean))
 print(cluster_profile, digits = 2)
 
-# 每一群有哪些模型
+# Models in each cluster
 for (g in sort(unique(cl_all))) {
   cat("\nCluster", g, "(", sum(cl_all == g), "models ):\n")
   cat(strwrap(paste(names(cl_all)[cl_all == g], collapse = ", "), width = 100),
       sep = "\n")
 }
 
-# 群 × 类别 的 heatmap
+# Heatmap by cluster and category
 prof_mat <- as.matrix(cluster_profile[, families])
 rownames(prof_mat) <- paste0(
   "Cluster ", cluster_profile$cluster,
@@ -820,14 +820,14 @@ p_cluster <- ggplot(prof_df, aes(x = family, y = model_name, fill = value)) +
 print(p_cluster)
 
 
-# 组合内模型的分群（相对强弱在组合内重新计算）
+# Cluster the panel models after recalculating relative strengths within the panel
 hc_panel <- hclust(dist(rel_panel), method = "ward.D2")
 par(mar = c(12, 4, 3, 1))
 plot(hc_panel, hang = -1, cex = 0.8, xlab = "", sub = "",
      main = "Clustering of Panel Models by Relative Error Profile (EM)")
 
 
-# 分群稳定性：用 EM Bootstrap 的前 B_clust 轮重新分群，统计两两模型被分在同一群的频率
+# Assess stability by reclustering the first B_clust EM bootstrap replicates and counting how often each model pair shares a cluster
 B_clust <- min(200, B_boot)
 co_mat <- matrix(0, nrow(Y), nrow(Y), dimnames = list(rownames(Y), rownames(Y)))
 
@@ -838,7 +838,7 @@ for (b in seq_len(B_clust)) {
 }
 co_mat <- co_mat / B_clust
 
-# 每一群内部的平均共同分群频率（越接近 1 越稳定）
+# Mean pairwise co-clustering frequency within each cluster (closer to 1 indicates greater stability)
 cluster_stability <- sapply(sort(unique(cl_all)), function(g) {
   mem <- which(cl_all == g)
   if (length(mem) < 2) return(NA_real_)
@@ -854,24 +854,24 @@ data.frame(
 
 
 # ----------------------------------------
-# 3.7 检验「顶尖模型是否全面领先」（EM）
+# 3.7 Test whether the top models lead across all categories using EM
 # ----------------------------------------
 #
 
 # ----------------------------------------
-# (a) 各类指令下的名次与 Kendall's W
+# (a) Rankings by instruction category and Kendall's W
 # ----------------------------------------
 #
-# W = 1 代表每一类指令的模型排名完全一致（全面领先）；越接近 0 代表各类排名越不一致。组合内模型多数接近满分，W 偏低有一部分来自抽样噪音。
+# W = 1 means identical rankings across categories. Values closer to 0 indicate less agreement. Sampling noise can lower W because most panel models score near the ceiling.
 
-# 各类指令下的组合内名次（1 = 最好）
+# Rank within the panel for each instruction category (1 is best)
 rank_mat <- apply(-rate_em[panel_models, , drop = FALSE], 2, rank,
                   ties.method = "average")
 rank_table <- data.frame(overall_rank = seq_along(panel_models),
                          rank_mat[, family_order], check.names = FALSE)
 rank_table
 
-# Kendall's W（含 ties 校正）
+# Kendall's W with tie correction
 kendall_w <- function(rate_mat) {
   R <- apply(-rate_mat, 2, rank, ties.method = "average")
   n <- nrow(R)
@@ -896,24 +896,24 @@ data.frame(
 
 
 # ----------------------------------------
-# (b) 排名反转：逐类比较组合内每一对模型
+# (b) Rank reversals for each pair of panel models by category
 # ----------------------------------------
 #
-# 反转 = 整体名次较低的模型，在某一类指令上显著较强。共 105 对 × 9 类 = 945 个检验，用 BH（FDR）校正。
+# A reversal occurs when a lower-ranked model performs significantly better in a category. Apply the BH correction to control the FDR across 105 pairs × 9 categories = 945 tests.
 
-# Bootstrap 双尾 p 值
+# Two-sided bootstrap p-value
 boot_p <- function(d) min(1, 2 * min(mean(d <= 0), mean(d >= 0)))
 
-# 组合内每一对模型、每一类的 paired 差异检验
+# Test paired differences for each model pair and category in the panel
 run_pair_tests <- function(rate_mat, boot_arr) {
-  pair_idx <- t(combn(length(panel_models), 2))   # 第 1 列 = 整体名次较高的模型
+  pair_idx <- t(combn(length(panel_models), 2))   # The first column identifies the higher-ranked model overall
   out <- vector("list", nrow(pair_idx) * length(families))
   k <- 0
   for (r in seq_len(nrow(pair_idx))) {
     a <- panel_models[pair_idx[r, 1]]
     b <- panel_models[pair_idx[r, 2]]
     for (f in families) {
-      d <- boot_arr[, a, f] - boot_arr[, b, f]   # 同一轮内相减 = paired 差异
+      d <- boot_arr[, a, f] - boot_arr[, b, f]   # Subtract within each replicate to obtain paired differences
       k <- k + 1
       out[[k]] <- data.frame(
         higher_overall = a,
@@ -948,13 +948,13 @@ summarize_pair_tests <- function(pt) {
 pair_tests <- run_pair_tests(rate_em, boot_em)
 summarize_pair_tests(pair_tests)
 
-# 未校正 p < 0.05 的反转（探索用）
+# Exploratory reversals with unadjusted p < 0.05
 rev_sig <- subset(pair_tests, diff < 0 & p_boot < 0.05)
 print(rev_sig[order(rev_sig$p_boot), ], digits = 3, row.names = FALSE)
 
 
 # ----------------------------------------
-# (c) 第 1 名是否每一类都领先
+# (c) Does the top-ranked model lead in every category?
 # ----------------------------------------
 
 top1   <- panel_models[1]
@@ -981,13 +981,13 @@ print(p_vs_top)
 
 
 # ----------------------------------------
-# 3.8 验证：与单一指令版、重叠版比较
+# 3.8 Validate against the single-instruction and overlapping approaches
 # ----------------------------------------
 #
-# - **单一指令版**：不需要独立假设，但只用 305 题。若与 EM 结论一致，代表 EM 的假设没有扭曲结果。
-# - **重叠版**：用全部题目但有失败传染，用来展示若不处理归因问题会差多少。
+# - **Single-instruction approach** — Uses only 305 prompts and requires no independence assumption. Agreement with EM suggests that its assumptions have little effect on the conclusions.
+# - **Overlapping approach** — Uses all prompts and illustrates how much failure spillover can affect results when attribution is unresolved.
 
-# 每一类：三种版本的平均成功率，以及与 EM 的相关（跨 122 个模型）
+# For each category, compare mean success rates across the three approaches and correlations with EM across 122 models
 compare_versions <- data.frame(
   family         = families,
   single         = colMeans(rate_single),
@@ -999,7 +999,7 @@ compare_versions <- data.frame(
 )
 print(compare_versions, digits = 3, row.names = FALSE)
 
-# 相对强弱的一致性（全部模型 × 类别）
+# Agreement in relative strengths across all models and categories
 rel_all_single  <- relative_strength(rate_single, n_single)
 rel_all_overlap <- relative_strength(rate_overlap, n_overlap)
 data.frame(
@@ -1008,8 +1008,8 @@ data.frame(
                                   cor(as.vector(rel_all_overlap), as.vector(rel_all))), 3)
 )
 
-# CI 宽度（组合内模型平均，百分点）
-# 注意：单一指令版在 100% 的格子会出现宽度为 0 的退化 CI
+# Mean CI width across panel models in percentage points
+# Single-instruction cells with 100% success yield degenerate intervals of zero width
 ci_lo_single <- apply(boot_single, c(2, 3), quantile, probs = 0.025)
 ci_hi_single <- apply(boot_single, c(2, 3), quantile, probs = 0.975)
 data.frame(
@@ -1020,7 +1020,7 @@ data.frame(
 )
 
 
-# 分群一致性：用单一指令版 / 重叠版重做分群，与 EM 版比较（同样的 k）
+# Compare single-instruction and overlapping clusterings with EM using the same k
 cl_single  <- cutree(hclust(dist(rel_all_single), method = "ward.D2"), k_best)
 cl_overlap <- cutree(hclust(dist(rel_all_overlap), method = "ward.D2"), k_best)
 
@@ -1035,7 +1035,7 @@ data.frame(
 )
 
 
-# 「是否全面领先」的结论：单一指令版重做一次排名反转检验
+# Repeat the rank reversal test on single-instruction prompts to check whether the leaders dominate every category
 pair_tests_single <- run_pair_tests(rate_single, boot_single)
 merge(
   setNames(summarize_pair_tests(pair_tests), c("result", "EM")),
@@ -1045,15 +1045,15 @@ merge(
 
 
 # ----------------------------------------
-# 3.9 资料品质检查与敏感度分析
+# 3.9 Data quality checks and sensitivity analysis
 # ----------------------------------------
 #
-# 找出「整体准确率 ≥ 0.75，但某一种指令 ≤ 20%」的情况。很多强模型同时在同一种指令上几乎全错，比较可能是评测流程的问题。
+# Flag models with overall accuracy ≥ 0.75 and success ≤ 20% on an instruction type. If many strong models fail nearly every instance of the same type, the evaluation process may be at fault.
 
-# 单一指令 prompt，在 instruction_id 层级计算成功率
+# Compute success rates by instruction_id for single-instruction prompts
 meta_single <- subset(ifeval_meta, item_id %in% item_ids[is_single])
 iid_items   <- split(match(meta_single$item_id, item_ids), meta_single$instruction_id)
-rate_iid    <- sapply(iid_items, function(idx) rowMeans(Y[, idx, drop = FALSE]))  # 模型 × instruction_id
+rate_iid    <- sapply(iid_items, function(idx) rowMeans(Y[, idx, drop = FALSE]))  # Models by instruction_id
 n_iid       <- sapply(iid_items, length)
 
 strong <- overall_acc >= 0.75
@@ -1086,10 +1086,10 @@ if (nrow(anomaly) > 0) {
 
 
 # ----------------------------------------
-# 敏感度分析：排除可疑指令后重做 EM 与分群
+# Sensitivity analysis — Repeat EM and clustering after excluding suspect instructions
 # ----------------------------------------
 #
-# 可疑指令所在 prompt 的整题结果仍受它影响，所以排除「含有该指令的整个 prompt」，再重跑 EM 与分群，看分群结构是否改变。
+# A suspect instruction affects the entire prompt outcome. Remove every prompt containing it, then rerun EM and clustering to check for changes in cluster structure.
 
 sus_id    <- "change_case:english_capital"
 sus_items <- unique(ifeval_meta$item_id[ifeval_meta$instruction_id == sus_id])
@@ -1104,33 +1104,33 @@ rel_keep <- relative_strength(em_keep$p, n_keep)
 d_keep   <- dist(rel_keep)
 hc_keep  <- hclust(d_keep, method = "ward.D2")
 
-# 排除后的最佳群数
+# Optimal number of clusters after exclusion
 sil_keep <- sapply(k_grid, function(k) {
   mean(cluster::silhouette(cutree(hc_keep, k), d_keep)[, "sil_width"])
 })
 data.frame(k = k_grid, avg_silhouette = round(sil_keep, 3))
 
-# 用相同的 k 比较分群
+# Compare clusterings at the same k
 cl_keep <- cutree(hc_keep, k_best)
 print(table(Main = cl_all, Excluded = cl_keep))
 cat("ARI（主分析 vs 排除可疑指令）：", round(adj_rand(cl_all, cl_keep), 3), "\n")
 
-# 排除后每一群的平均相对强弱
+# Mean relative strengths by cluster after exclusion
 profile_keep <- aggregate(as.data.frame(rel_keep), by = list(cluster = cl_keep), FUN = mean)
 profile_keep$n_models <- as.vector(table(cl_keep))
 print(profile_keep, digits = 2)
 
 
 # ----------------------------------------
-# 附录 A：k-means 与 Ward 分群比较
+# Appendix A. Compare k-means and Ward clustering
 # ----------------------------------------
 #
-# Ward 与 k-means 的目标相同（群内平方和最小），差别在找解的方式：Ward 由下往上逐步合并、结果固定且有树状图；k-means 需先指定 k、结果与起始值有关（用多组起始值缓解）。这里用相同的 k 比较两者的分群结果。
+# Both methods aim to minimize the within-cluster sum of squares. Ward's method merges clusters from the bottom up and produces a deterministic dendrogram. K-means requires a preset k and depends on initialization, so use multiple starts. Compare both methods at the same k.
 
 set.seed(2026)
 km <- kmeans(rel_all, centers = k_best, nstart = 50)
 
-# 群内平方和
+# Within-cluster sum of squares
 wss <- function(X, cl) sum(sapply(unique(cl), function(g) {
   Xg <- X[cl == g, , drop = FALSE]
   sum(sweep(Xg, 2, colMeans(Xg))^2)
@@ -1144,8 +1144,8 @@ data.frame(
 print(table(Ward = cl_all, KMeans = km$cluster))
 cat("ARI（Ward vs k-means）：", round(adj_rand(cl_all, km$cluster), 3), "\n")
 
-# 分到不同群的模型（每个 k-means 群对应到重叠最多的 Ward 群）
-map <- apply(table(km$cluster, cl_all), 1, which.max)   # 名称 = k-means 群，值 = Ward 群
+# Models assigned to different clusters after matching each k-means cluster to the Ward cluster with the largest overlap
+map <- apply(table(km$cluster, cl_all), 1, which.max)   # Names identify k-means clusters and values identify Ward clusters
 mapped <- map[as.character(km$cluster)]
 diff_models <- names(cl_all)[mapped != cl_all]
 data.frame(
@@ -1158,13 +1158,13 @@ data.frame(
 
 # Stage 4: Bayesian hierarchical logistic model, odds ratios, and comparison with Stage 3
 #
-# 可单独执行（不需要先跑 Stage 1–3）；若已跑过 Stage 1–2，会沿用 panel_models，并在 4.6 与 rel_panel 对照。
-# 需要的套件：brms（需要 Stan 工具链：rstan 或 cmdstanr）、ggplot2、bayesplot
+# Run independently of Stages 1–3. If Stages 1–2 have run, reuse panel_models and compare with rel_panel in Section 4.6.
+# Required packages include brms (with a Stan toolchain via rstan or cmdstanr), ggplot2 and bayesplot
 #
-# 模型（与 Final Project (Stage 4 OR corrected).R 相同）：
+# Model specification from Final Project (Stage 4 OR corrected).R
 #   success ~ 1 + family_* + prompt_words_z
 #             + (1 + family_* || model_name) + (1 | item_id)
-#   前 15 名模型 × 534 题；constraint_count 不进入模型（与 family_* 高度共线，与 Stage 3 notebook 一致）
+#   Top 15 models × 534 prompts. Omit constraint_count because it is highly collinear with family_*, as in the Stage 3 notebook.
 #################################################################################################
 
 library(brms)
@@ -1172,7 +1172,7 @@ library(ggplot2)
 library(bayesplot)
 
 # ----------------------------------------
-# 4.0 资料与设定
+# 4.0 Data and settings
 # ----------------------------------------
 
 ifeval_meta       <- read.csv("Data/openeval_item_instruction_metadata_long.csv")
@@ -1181,7 +1181,7 @@ ifeval_meta_total <- read.csv("ifeval_merged_analysis.csv")
 
 families <- sort(unique(ifeval_meta$instruction_family))
 fam_cols <- paste0("family_", families)
-# panel_models：观察准确率前 15 名（与 Stage 1 的 stability_sorted[1:15] 相同）
+# panel_models contains the top 15 models by observed accuracy, matching stability_sorted[1:15] in Stage 1
 if (!exists("panel_models")) {
   acc <- rowMeans(as.matrix(ifeval_binary[, -1]))
   panel_models <- as.character(ifeval_binary$model_name[order(acc, decreasing = TRUE)][1:15])
@@ -1190,14 +1190,14 @@ print(panel_models)
 
 
 # ----------------------------------------
-# 4.1 整理数据：每行 = 一个模型在一道 prompt 上的结果
+# 4.1 Prepare one row per model and prompt outcome
 # ----------------------------------------
 
 d4 <- subset(ifeval_meta_total, model_name %in% panel_models)
-d4$n_instr <- d4$constraint_count            # 只在 4.6 的 PPC 中用来分组，不进入模型
+d4$n_instr <- d4$constraint_count            # Use only for grouping in the PPC in Section 4.6 and exclude from the model
 
-# prompt_words：与 Stage 3 notebook 相同（prompt.str.split().str.len()，以空白分隔的词数）
-# 标准化与 StandardScaler 相同：减均值、除以总体标准差（分母 n）
+# prompt_words counts whitespace-delimited words as in the Stage 3 notebook (prompt.str.split().str.len())
+# Match StandardScaler by subtracting the mean and dividing by the population standard deviation (denominator n)
 d4$prompt_words   <- lengths(regmatches(d4$prompt, gregexpr("[^[:space:]]+", d4$prompt)))
 pw_mean           <- mean(d4$prompt_words)
 pw_sd             <- sqrt(mean((d4$prompt_words - pw_mean)^2))
@@ -1209,11 +1209,11 @@ cat("观测数：", nrow(d4), "（", length(unique(d4$model_name)), "个模型 �
 
 
 # ----------------------------------------
-# 4.2 拟合模型
+# 4.2 Fit the model
 # ----------------------------------------
-# (1 + 类别 || model_name)：每个模型有自己的截距与各类斜率，随机效应彼此不相关（15 个模型估不稳相关矩阵）
-# (1 | item_id)          ：prompt 随机效应
-# file_refit = "on_change"：公式或数据改变时自动重新拟合，否则直接读取 .rds
+# (1 + category || model_name) gives each model its own intercept and category slopes. Assume uncorrelated random effects because 15 models provide too little information to estimate the correlation matrix reliably.
+# (1 | item_id) adds a random intercept for each prompt
+# file_refit = "on_change" refits when the formula or data change and otherwise loads the .rds file
 
 fam_terms <- paste(fam_cols, collapse = " + ")
 form4 <- bf(as.formula(paste0(
@@ -1224,7 +1224,7 @@ form4 <- bf(as.formula(paste0(
 prior4 <- c(
   prior(normal(0, 2.5), class = "Intercept"),
   prior(normal(0, 2.5), class = "b"),
-  prior(normal(0, 1),   class = "sd")      # 随机效应标准差：半正态先验
+  prior(normal(0, 1),   class = "sd")      # Half-normal priors for random effect standard deviations
 )
 
 fit4 <- brm(
@@ -1232,25 +1232,25 @@ fit4 <- brm(
   chains = 4, iter = 2000, warmup = 1000, cores = 4, seed = 2026,
   control = list(adapt_delta = 0.95),
   file = "stage4_fit_merged_pw", file_refit = "on_change"
-  # , backend = "cmdstanr"               # 若 rstan 在 Windows 上有问题，可改用 cmdstanr
+  # , backend = "cmdstanr"               # Try cmdstanr if rstan has problems on Windows
 )
 
 
 # ----------------------------------------
-# 4.3 收敛诊断
+# 4.3 Convergence diagnostics
 # ----------------------------------------
-# 标准：所有参数 R-hat < 1.01；有效样本比例不要太低；没有 divergent transitions
-# 用 posterior 套件计算诊断指标，避免 rhat() / neff_ratio() 被其他套件遮盖
+# Check that all R-hat values are below 1.01, effective sample size ratios are sufficiently high and there are no divergent transitions
+# Use posterior for diagnostics to avoid conflicts with rhat() or neff_ratio() from other packages
 draws4   <- posterior::as_draws_array(fit4)
 diag4    <- posterior::summarise_draws(draws4, "rhat", "ess_bulk", "ess_tail")
 n_draws  <- posterior::ndraws(draws4)
 
 rhat_all <- diag4$rhat
-neff_all <- diag4$ess_bulk / n_draws          # 有效样本比例
+neff_all <- diag4$ess_bulk / n_draws          # Effective sample size ratio
 np4      <- brms::nuts_params(fit4)
 n_div    <- sum(np4$Value[np4$Parameter == "divergent__"])
 
-# 列出 R-hat 最大的几个参数，方便检查
+# List the parameters with the largest R-hat values for inspection
 print(head(diag4[order(-diag4$rhat), ], 10))
 
 
@@ -1258,8 +1258,8 @@ cat("最大 R-hat：", round(max(rhat_all, na.rm = TRUE), 3), "\n")
 cat("最小有效样本比例：", round(min(neff_all, na.rm = TRUE), 3), "\n")
 cat("divergent transitions：", n_div, "\n")
 
-# MCMC 轨迹图与后验密度：4 条链应充分混合、彼此重叠，看不出趋势
-# MCMC 轨迹图与后验密度：4 条链应充分混合、彼此重叠，看不出趋势
+# MCMC traces and posterior densities should show four well-mixed, overlapping chains with no trends
+# MCMC traces and posterior densities should show four well-mixed, overlapping chains with no trends
 mcmc_vars <- c("b_family_change_case", "b_family_language",
                "sd_model_name__family_change_case", "sd_model_name__family_language")
 bayesplot::color_scheme_set("brewer-Set1")
@@ -1270,20 +1270,20 @@ print(mcmc_plot(fit4, type = "dens_overlay", variable = mcmc_vars, facet_args = 
 # ---------------------------------------
 
 # ----------------------------------------
-# 4.4 Odds ratio：后验摘要与 Stage 3 对照
+# 4.4 Posterior odds ratio summaries and comparison with Stage 3
 # ----------------------------------------
 #
-# family_*：含有该类指令 vs 不含时，成功几率的倍数（其他类别与模型固定）
-# prompt_words：prompt 词数每增加 1 个标准差，成功几率的倍数
+# family_* gives the odds ratio for success with versus without that instruction category, holding other categories and the model fixed
+# prompt_words gives the odds ratio for success per standard deviation increase in prompt word count
 #
-# 计算方式（与原版的差别）：
-# 1. 对每个 MCMC 抽样计算 OR，再取后验中位数与 2.5% / 97.5% 分位数
-#    （原版用 exp(后验均值 β)，但 exp(E[β]) ≠ E[exp(β)]）
-# 2. 本模型有 prompt 随机效应，β 是「同一道题内」的条件 OR；Stage 3 没有，是对所有题平均的边际 OR。
-#    为了与 Stage 3 放在同一尺度，换算为近似边际 OR：β_marg = β / sqrt(1 + c² σ_u²)，c = 16√3 / (15π)
-# 3. Stage 3 对照两组：
-#    OR_stage3       = notebook 结果（122 个模型，C = 1000）
-#    OR_stage3_top15 = 同一 Stage 3 设定，只用前 15 名模型重新拟合（与本模型数据相同，比较最公平）
+# Changes to the original calculation
+# 1. Compute the OR for each MCMC draw, then report the posterior median and the 2.5th and 97.5th percentiles
+#    The original calculation used exp(posterior mean of β), but exp(E[β]) ≠ E[exp(β)]
+# 2. With prompt random effects, exp(β) is a conditional OR within a prompt. Stage 3 omits these effects and reports a marginal OR across prompts.
+#    For comparison with Stage 3, approximate the marginal OR using β_marg = β / sqrt(1 + c² σ_u²), where c = 16√3 / (15π)
+# 3. Compare two Stage 3 estimates
+#    OR_stage3       = notebook results (122 models, C = 1000)
+#    OR_stage3_top15 = Stage 3 refit on the top 15 models for a direct comparison using the same data
 or_terms  <- c(fam_cols, "prompt_words_z")
 or_labels <- c(families, "prompt_words (per SD)")
 
@@ -1292,9 +1292,9 @@ beta_draws <- beta_draws[, paste0("b_", or_terms), drop = FALSE]
 sigma_u    <- as.vector(unclass(as_draws_matrix(fit4, variable = "sd_item_id__Intercept")))
 
 c2       <- (16 * sqrt(3) / (15 * pi))^2                                  # ≈ 0.346
-or_draws <- exp(sweep(beta_draws, 1, 1 / sqrt(1 + c2 * sigma_u^2), "*"))  # 每个抽样的边际 OR
+or_draws <- exp(sweep(beta_draws, 1, 1 / sqrt(1 + c2 * sigma_u^2), "*"))  # Marginal OR for each draw
 
-# Stage 3 notebook 结果（Logistic Regression, CART And XGBoost.ipynb §4.4）
+# Stage 3 notebook results (Logistic Regression, CART And XGBoost.ipynb §4.4)
 or_stage3 <- c(
   change_case = 0.0861, language = 0.1687, combination = 0.3545,
   length_constraints = 0.3764, keywords = 0.5319, startend = 0.5839,
@@ -1332,9 +1332,9 @@ print(p_or)
 
 
 # ----------------------------------------
-# 4.6 模型专长：σ_f 与 γ_mf
+# 4.6 Model specialization by σ_f and γ_mf
 # ----------------------------------------
-# σ_f：各模型在第 f 类上的差异有多大；γ_mf：模型 m 在第 f 类上的偏差（95% CrI 不含 0 才算有证据）
+# σ_f measures variation across models in category f. γ_mf is the deviation for model m in category f. Treat a deviation as supported only if its 95% CrI excludes zero.
 
 vc <- VarCorr(fit4)$model_name$sd
 sigma_tab <- data.frame(term = rownames(vc), sd = vc[, "Estimate"],
@@ -1351,7 +1351,7 @@ gamma_tab$credible <- gamma_tab$lower > 0 | gamma_tab$upper < 0
 cat("\n可信区间不含 0 的「模型 × 类别」偏差：", sum(gamma_tab$credible), "/", nrow(gamma_tab), "\n")
 print(subset(gamma_tab, credible), digits = 3, row.names = FALSE)
 
-# 若已执行 Stage 2，与相对强弱 rel_panel 对照
+# Compare with relative strengths in rel_panel if Stage 2 has run
 if (exists("rel_panel")) {
   gamma_mat <- tapply(gamma_tab$gamma, list(gamma_tab$model, gamma_tab$family), identity)
   gamma_mat <- gamma_mat[panel_models, families]
@@ -1377,9 +1377,9 @@ print(p_gamma)
 
 
 # ----------------------------------------
-# 4.7 后验预测检验（PPC）
+# 4.7 Posterior predictive checks (PPC)
 # ----------------------------------------
-# 500 份模拟资料；ppp = 模拟值 ≥ 实际值的比例，接近 0 或 1 表示模型无法重现该特征
+# Use 500 simulated datasets. ppp is the fraction of simulated values at least as large as the observed value. Values near 0 or 1 suggest the model cannot reproduce that feature.
 
 set.seed(2026)
 yrep <- posterior_predict(fit4, ndraws = 500)
@@ -1409,10 +1409,10 @@ ppc_tab <- data.frame(
   row.names = NULL
 )
 print(ppc_tab, digits = 3, row.names = FALSE)
-# 只显示最关键的 3 行：依指令数的通过率
+# Show only the three key rows for pass rates by instruction count
 print(subset(ppc_tab, grepl("^n_instructions", statistic)), digits = 3, row.names = FALSE)
 
-# 其余统计量用一句话总结：ppp 落在 0.05–0.95 之间 = 没有明显失配
+# Summarize the remaining statistics in one sentence. Values of ppp between 0.05 and 0.95 indicate no obvious lack of fit.
 cat("其余统计量 ppp 都在 0.05–0.95 之间：",
     all(ppc_tab$ppp > 0.05 & ppc_tab$ppp < 0.95), "\n")
 ppc_plot <- subset(ppc_tab, grepl("^family|^n_instructions", statistic))
